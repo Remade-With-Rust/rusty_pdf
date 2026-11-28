@@ -9,7 +9,7 @@ The plan, the consumers and the gates are in
 
 | Crate | What | State |
 |---|---|---|
-| [`rusty_pdf_core`](crates/rusty_pdf_core) | objects, xref, repair, encryption, filters, pages, content, text layer, images, edit, save | phase 1, working, not yet published |
+| [`rusty_pdf_core`](crates/rusty_pdf_core) | objects, xref, repair, encryption, filters, pages, content, text layer, images, edit, save | phase 1, [on crates.io](https://crates.io/crates/rusty_pdf_core) |
 | `rusty_pdf_font` | font programs and subsetting, shared by render and write | phase 2 |
 | `rusty_pdf_render` | content interpreter, `Device` trait, rasteriser | phase 2 |
 | `rusty_pdf_write` | document builder, PDF/A, PDF/X, tagged PDF | phase 3 |

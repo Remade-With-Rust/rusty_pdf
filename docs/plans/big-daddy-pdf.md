@@ -7,9 +7,14 @@ gated. `rusty_pdf_core` reads classic and stream cross-references, object stream
 updates and damaged files; decrypts RC4, AES-128 and AES-256 with user and owner passwords;
 decodes all stream filters including the four image codecs; and offers pages, content, a text
 layer, image decoding, editing, and incremental and full saves. On the pinned pdf.js corpus it
-opens 986 of 989 files with no panics and no timeouts (README has the table). Open phase 1 gate
-items: the FFAI port and its OCR diff, `qpdf --check` (not installed here), a CPU-hour of
-libFuzzer, and publishing. Nothing is committed or pushed yet, and there is no GitHub repository.
+opens 986 of 989 files with no panics and no timeouts (README has the table).
+
+`rusty_pdf_core` 0.1.0 is on crates.io and the repository is public. FFAI's trial port of
+`ffai-media/src/pdf.rs` passed its 12 tests; its diff of composited pages over the corpus found
+one bug here (JPEG 2000 palette indexes, fixed before release) and eight differences where the
+old lopdf path was wrong. Open phase 1 gate items: FFAI's port merged from crates.io, `qpdf
+--check` on every save (qpdf is not installed on the development machine), a CPU-hour of
+libFuzzer, and `deputy gate` (needs the vault passphrase).
 
 ## 1. What this is
 
