@@ -1,0 +1,17 @@
+# Portfolio check - calls the shared harness in Remade-With-Rust/.github.
+name: portfolio-check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: Remade-With-Rust/.github/.github/workflows/portfolio-test.yml@main
+    with:
+      command: test

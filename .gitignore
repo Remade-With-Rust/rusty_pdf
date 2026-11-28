@@ -1,0 +1,7 @@
+**/*.rs.bk
+.claude/worktrees/
+/corpus/
+/fuzz/artifacts/
+/fuzz/corpus/
+/parity/out/
+target/

@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "parity"]
+exclude = ["fuzz"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Remade-With-Rust/rusty_pdf"
+authors = ["Mata Network <https://www.mata.network>"]
+
+# Requirements are written by `cargo add`, never copied from a document;
+# `Cargo.lock` is what pins a build.
+[workspace.dependencies]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[profile.release]
+debug = 1

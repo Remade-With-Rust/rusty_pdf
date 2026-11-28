@@ -1,0 +1,22 @@
+[package]
+name = "rusty_pdf_parity"
+version = "0.0.0"
+description = "Differential harness: rusty_pdf against the upstream stacks it replaces. Not published."
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+lopdf = "0.47.0"
+rusty_pdf_core = { path = "../crates/rusty_pdf_core" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+fax = "0.3.0"
+hayro-ccitt = "0.3.0"
+rusty_jpx = "0.1.1"

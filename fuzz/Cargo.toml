@@ -1,0 +1,28 @@
+[package]
+name = "rusty_pdf_fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rusty_pdf_core = { path = "../crates/rusty_pdf_core" }
+
+# Its own workspace: libFuzzer builds need nightly and sanitizer flags that
+# the main workspace must not inherit.
+[workspace]
+
+[[bin]]
+name = "parse_document"
+path = "fuzz_targets/parse_document.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "content_stream"
+path = "fuzz_targets/content_stream.rs"
+test = false
+doc = false
