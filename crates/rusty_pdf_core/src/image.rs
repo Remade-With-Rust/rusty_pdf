@@ -243,7 +243,7 @@ fn color_space(doc: &Document, object: &Object, resources: Option<&Dictionary>, 
             let wanted = (hival + 1) * base.components();
             let mut palette = match arg(3)? {
                 Object::String(s, _) => s.clone(),
-                Object::Stream(s) => doc.decode_partial(s, Cap::clip(wanted))?.data,
+                Object::Stream(s) => doc.decode_partial(s, Cap::clip(wanted))?.data.into_owned(),
                 _ => return image_error("Indexed colour space has no lookup table"),
             };
             palette.truncate(wanted);
@@ -274,6 +274,20 @@ fn unpack(raw: &[u8], width: usize, height: usize, components: usize, bits: usiz
         match bits {
             8 => out.extend_from_slice(&row[..per_row.min(row.len())]),
             16 => out.extend(row.as_chunks::<2>().0.iter().take(per_row).map(|p| p[0])),
+            1 => {
+                // A whole input byte at a time: one table row of 8 samples.
+                let table = if scale { &EXPAND_1BIT_SCALED } else { &EXPAND_1BIT_RAW };
+                let full = per_row / 8;
+                for &b in row.iter().take(full) {
+                    out.extend_from_slice(&table[usize::from(b)]);
+                }
+                let rest = per_row % 8;
+                if rest > 0 {
+                    if let Some(&b) = row.get(full) {
+                        out.extend_from_slice(&table[usize::from(b)][..rest]);
+                    }
+                }
+            }
             _ => {
                 let max = (1u16 << bits) - 1;
                 for s in 0..per_row {
@@ -289,6 +303,29 @@ fn unpack(raw: &[u8], width: usize, height: usize, components: usize, bits: usiz
     }
     out
 }
+
+/// The 8 samples of one byte of 1-bit data, most significant bit first,
+/// with a set bit as `one`.
+const fn expand_1bit(one: u8) -> [[u8; 8]; 256] {
+    let mut table = [[0u8; 8]; 256];
+    let mut b = 0;
+    while b < 256 {
+        let mut i = 0;
+        while i < 8 {
+            if (b >> (7 - i)) & 1 == 1 {
+                table[b][i] = one;
+            }
+            i += 1;
+        }
+        b += 1;
+    }
+    table
+}
+
+/// 1-bit samples stretched to 0 / 255.
+static EXPAND_1BIT_SCALED: [[u8; 8]; 256] = expand_1bit(255);
+/// 1-bit samples kept as 0 / 1 (palette indexes).
+static EXPAND_1BIT_RAW: [[u8; 8]; 256] = expand_1bit(1);
 
 /// Apply a `/Decode` array to 8-bit samples.
 fn apply_decode(samples: &mut [u8], decode: &[f64], components: usize) {
@@ -382,14 +419,14 @@ impl Document {
                 return image_error("encoded image data is damaged");
             }
             let geometry = Geometry { width, height, pixels };
-            match filters::canonical_name(&codec) {
-                b"DCTDecode" => self.decode_dct(&partial.data, parms.as_ref(), declared_space, geometry)?,
+            match filters::canonical_name(codec) {
+                b"DCTDecode" => self.decode_dct(&partial.data, parms.as_deref(), declared_space, geometry)?,
                 b"JPXDecode" => self.decode_jpx(&partial.data, dict, declared_space, geometry)?,
                 bilevel => {
                     let packed = if bilevel == b"CCITTFaxDecode" {
-                        decode_ccitt(&partial.data, parms.as_ref(), geometry)?
+                        decode_ccitt(&partial.data, parms.as_deref(), geometry)?
                     } else {
-                        self.decode_jbig2(&partial.data, parms.as_ref(), geometry)?
+                        self.decode_jbig2(&partial.data, parms.as_deref(), geometry)?
                     };
                     let space = declared_space.unwrap_or(ColorSpace::Gray);
                     if space.components() != 1 {
@@ -423,8 +460,17 @@ impl Document {
             if partial.data.len() < expected && !options.pad_short_data {
                 return image_error(format!("{} bytes of samples, {expected} needed", partial.data.len()));
             }
-            let scale = !matches!(space, ColorSpace::Indexed { .. });
-            (space, unpack(&partial.data, width, height, components, bits, scale), None)
+            let samples = if bits == 8 {
+                // 8-bit rows are already one byte per sample with no row
+                // padding: the decoded buffer IS the samples, no copy.
+                let mut data = partial.data.into_owned();
+                data.truncate(expected);
+                data
+            } else {
+                let scale = !matches!(space, ColorSpace::Indexed { .. });
+                unpack(&partial.data, width, height, components, bits, scale)
+            };
+            (space, samples, None)
         };
 
         let components = space.components();
@@ -539,11 +585,16 @@ impl Document {
         };
         let n = space.components();
         let scale = !matches!(space, ColorSpace::Indexed { .. });
-        let planes = color.iter().take(n).map(|i| plane(*i, scale)).collect::<Result<Vec<_>>>()?;
-        let mut samples = Vec::with_capacity(g.pixels * n);
-        for i in 0..g.pixels {
-            for p in &planes {
-                samples.push(p.get(i).copied().unwrap_or(0));
+        // Each component straight into its interleaved slots: one buffer,
+        // no per-plane staging.
+        let mut samples = vec![0u8; g.pixels * n];
+        for (k, index) in color.iter().take(n).enumerate() {
+            let c = &image.components[*index];
+            let data = image
+                .upsampled(*index)
+                .ok_or_else(|| Error::Image("JPEG 2000 component has no samples".into()))?;
+            for (slot, v) in samples.iter_mut().skip(k).step_by(n).zip(data.iter()) {
+                *slot = jpx_sample(*v, c.bits, c.signed, scale);
             }
         }
         let wants_alpha = self.lookup(dict, b"SMaskInData")?.as_i64().unwrap_or(0) != 0;
@@ -694,6 +745,27 @@ mod tests {
         assert_eq!(unpack(&[0x12, 0x34, 0xAB, 0xCD], 2, 1, 1, 16, true), [0x12, 0xAB]);
         // Rows are byte aligned.
         assert_eq!(unpack(&[0b1000_0000, 0b0100_0000], 2, 2, 1, 1, true), [255, 0, 0, 255]);
+        // The 1-bit table path against a bit-by-bit oracle: widths that are
+        // and are not whole bytes, both scalings, and short final rows.
+        let data: Vec<u8> = (0..97u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        for width in [1usize, 7, 8, 9, 15, 16, 17, 33] {
+            for scale in [true, false] {
+                let height = 5;
+                let row_bytes = width.div_ceil(8);
+                for take in [row_bytes * height, row_bytes * height - 1, row_bytes * 2 + 1] {
+                    let input = &data[..take.min(data.len())];
+                    let mut oracle = Vec::new();
+                    for row in input.chunks(row_bytes).take(height) {
+                        for x in 0..width {
+                            let Some(byte) = row.get(x / 8) else { break };
+                            let bit = (byte >> (7 - x % 8)) & 1;
+                            oracle.push(if scale { bit * 255 } else { bit });
+                        }
+                    }
+                    assert_eq!(unpack(input, width, height, 1, 1, scale), oracle, "width {width} scale {scale} take {take}");
+                }
+            }
+        }
     }
 
     #[test]

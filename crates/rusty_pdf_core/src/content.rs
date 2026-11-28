@@ -4,6 +4,163 @@ use crate::error::{Error, Result};
 use crate::object::{Dictionary, Object, Stream};
 use crate::parser::{find, is_whitespace, Parser};
 use crate::Limits;
+use std::borrow::Cow;
+use std::fmt;
+
+/// The operators of ISO 32000-2, Annex A: the source of truth for
+/// `standard_operator`'s match, which a test holds to it in both directions.
+#[cfg(test)]
+const OPERATORS: [&str; 73] = [
+    "b", "B", "b*", "B*", "BDC", "BI", "BMC", "BT", "BX", "c", "cm", "CS", "cs", "d", "d0", "d1", "Do", "DP", "EI",
+    "EMC", "ET", "EX", "f", "F", "f*", "G", "g", "gs", "h", "i", "ID", "j", "J", "K", "k", "l", "m", "M", "MP", "n",
+    "q", "Q", "re", "RG", "rg", "ri", "s", "S", "SC", "sc", "SCN", "scn", "sh", "T*", "Tc", "Td", "TD", "Tf", "TJ",
+    "Tj", "TL", "Tm", "Tr", "Ts", "Tw", "Tz", "v", "w", "W", "W*", "y", "'", "\"",
+];
+
+/// The static name of a standard operator, as one `match`: the compiler
+/// builds a decision tree on length and bytes, where a scan of
+/// the 73 standard names compared against each token in turn.
+fn standard_operator(token: &[u8]) -> Option<&'static str> {
+    Some(match token {
+        b"b" => "b",
+        b"B" => "B",
+        b"b*" => "b*",
+        b"B*" => "B*",
+        b"BDC" => "BDC",
+        b"BI" => "BI",
+        b"BMC" => "BMC",
+        b"BT" => "BT",
+        b"BX" => "BX",
+        b"c" => "c",
+        b"cm" => "cm",
+        b"CS" => "CS",
+        b"cs" => "cs",
+        b"d" => "d",
+        b"d0" => "d0",
+        b"d1" => "d1",
+        b"Do" => "Do",
+        b"DP" => "DP",
+        b"EI" => "EI",
+        b"EMC" => "EMC",
+        b"ET" => "ET",
+        b"EX" => "EX",
+        b"f" => "f",
+        b"F" => "F",
+        b"f*" => "f*",
+        b"G" => "G",
+        b"g" => "g",
+        b"gs" => "gs",
+        b"h" => "h",
+        b"i" => "i",
+        b"ID" => "ID",
+        b"j" => "j",
+        b"J" => "J",
+        b"K" => "K",
+        b"k" => "k",
+        b"l" => "l",
+        b"m" => "m",
+        b"M" => "M",
+        b"MP" => "MP",
+        b"n" => "n",
+        b"q" => "q",
+        b"Q" => "Q",
+        b"re" => "re",
+        b"RG" => "RG",
+        b"rg" => "rg",
+        b"ri" => "ri",
+        b"s" => "s",
+        b"S" => "S",
+        b"SC" => "SC",
+        b"sc" => "sc",
+        b"SCN" => "SCN",
+        b"scn" => "scn",
+        b"sh" => "sh",
+        b"T*" => "T*",
+        b"Tc" => "Tc",
+        b"Td" => "Td",
+        b"TD" => "TD",
+        b"Tf" => "Tf",
+        b"TJ" => "TJ",
+        b"Tj" => "Tj",
+        b"TL" => "TL",
+        b"Tm" => "Tm",
+        b"Tr" => "Tr",
+        b"Ts" => "Ts",
+        b"Tw" => "Tw",
+        b"Tz" => "Tz",
+        b"v" => "v",
+        b"w" => "w",
+        b"W" => "W",
+        b"W*" => "W*",
+        b"y" => "y",
+        b"'" => "'",
+        b"\"" => "\"",
+        _ => return None,
+    })
+}
+
+/// A content-stream operator: one of the standard operators (no allocation)
+/// or, for anything else a file contains, its own text.
+///
+/// It reads like a string: `op.operator.as_str()`, `op.operator == "Tj"`,
+/// `match op.operator.as_str() { … }` and `{}` formatting all work.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Operator(Cow<'static, str>);
+
+impl Operator {
+    /// The operator for a token from a content stream. Bytes that are not
+    /// UTF-8 are replaced, as before.
+    #[must_use]
+    pub fn from_bytes(token: &[u8]) -> Self {
+        match standard_operator(token) {
+            Some(op) => Self(Cow::Borrowed(op)),
+            None => Self(Cow::Owned(String::from_utf8_lossy(token).into_owned())),
+        }
+    }
+
+    /// The operator's text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for Operator {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Operator {
+    fn from(s: &str) -> Self {
+        Self::from_bytes(s.as_bytes())
+    }
+}
+
+impl PartialEq<str> for Operator {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for Operator {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl fmt::Debug for Operator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for Operator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// One operator with its operands, as written: `10 20 m` is operator `m`
 /// with operands `[10, 20]`.
@@ -14,7 +171,7 @@ use crate::Limits;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Operation {
     /// The operator. Operators are ASCII; bytes that are not are replaced.
-    pub operator: String,
+    pub operator: Operator,
     /// The operands, in order.
     pub operands: Vec<Object>,
 }
@@ -22,7 +179,7 @@ pub struct Operation {
 impl Operation {
     /// An operation from an operator and operands.
     pub fn new(operator: &str, operands: Vec<Object>) -> Self {
-        Self { operator: operator.to_owned(), operands }
+        Self { operator: Operator::from(operator), operands }
     }
 }
 
@@ -58,14 +215,27 @@ impl Content {
             if p.at_end() {
                 break;
             }
+            // A token that starts with a letter or a quote is an operator, or
+            // one of the keywords `true`, `false`, `null`: never anything else
+            // an object parse could produce. Read it once as a token, instead
+            // of failing an object parse first and reading it again.
+            if p.peek().is_some_and(|b| b.is_ascii_alphabetic() || b == b'\'' || b == b'"') {
+                let token = p.token();
+                let keyword = match token {
+                    b"true" => Some(Object::Boolean(true)),
+                    b"false" => Some(Object::Boolean(false)),
+                    b"null" => Some(Object::Null),
+                    _ => None,
+                };
+                match keyword {
+                    Some(o) => push_operand(&mut operands, o),
+                    None => operator(&mut p, token, &mut operands, &mut operations)?,
+                }
+                continue;
+            }
             let before = p.pos;
             match p.object() {
-                Ok(o) => {
-                    if operands.len() >= MAX_OPERANDS {
-                        operands.remove(0);
-                    }
-                    operands.push(o);
-                }
+                Ok(o) => push_operand(&mut operands, o),
                 Err(e @ Error::Limit { .. }) => return Err(e),
                 Err(_) => {
                     p.pos = before;
@@ -75,16 +245,7 @@ impl Content {
                         p.pos += 1;
                         continue;
                     }
-                    if token == b"BI" {
-                        let image = inline_image(&mut p)?;
-                        operands.clear();
-                        operations.push(Operation { operator: "BI".into(), operands: vec![Object::Stream(image)] });
-                    } else {
-                        operations.push(Operation {
-                            operator: String::from_utf8_lossy(token).into_owned(),
-                            operands: std::mem::take(&mut operands),
-                        });
-                    }
+                    operator(&mut p, token, &mut operands, &mut operations)?;
                 }
             }
         }
@@ -125,6 +286,32 @@ impl Content {
         }
         out
     }
+}
+
+/// Keep an operand for the next operator, dropping the oldest past the cap.
+fn push_operand(operands: &mut Vec<Object>, o: Object) {
+    if operands.len() >= MAX_OPERANDS {
+        operands.remove(0);
+    }
+    operands.push(o);
+}
+
+/// Close an operation: `token` is its operator, the operands so far its
+/// operands. `BI` starts an inline image, which is read whole.
+fn operator(p: &mut Parser<'_>, token: &[u8], operands: &mut Vec<Object>, operations: &mut Vec<Operation>) -> Result<()> {
+    if token == b"BI" {
+        let image = inline_image(p)?;
+        operands.clear();
+        operations.push(Operation { operator: Operator::from("BI"), operands: vec![Object::Stream(image)] });
+    } else {
+        // `operands` is a scratch that keeps its capacity: each operation gets
+        // an exact-size vector (none at all when it has no operands) and
+        // nothing regrows per operator.
+        let mut exact = Vec::with_capacity(operands.len());
+        exact.append(operands);
+        operations.push(Operation { operator: Operator::from_bytes(token), operands: exact });
+    }
+    Ok(())
 }
 
 /// An inline image; `BI` is already consumed.
@@ -238,7 +425,7 @@ mod tests {
             .unwrap()
             .operations
             .into_iter()
-            .map(|o| (o.operator, o.operands.len()))
+            .map(|o| (o.operator.to_string(), o.operands.len()))
             .collect()
     }
 
@@ -276,6 +463,24 @@ mod tests {
         assert_eq!(image.raw(), b"\x01\xFFEI\x02 EI\x80");
         assert_eq!(c.operations[1].operator, "Q");
         assert!(Content::parse(b"BI /W 1 /H 1 /F /Fl ID \x00\x01\x02").is_err());
+    }
+
+    #[test]
+    fn standard_operators_are_static_and_others_are_kept() {
+        let c = Content::parse(b"q 1 0 0 1 0 0 cm Q foo").unwrap();
+        assert!(matches!(c.operations[0].operator.0, Cow::Borrowed("q")));
+        assert!(matches!(c.operations[2].operator.0, Cow::Borrowed("Q")));
+        assert!(matches!(&c.operations[3].operator.0, Cow::Owned(s) if s == "foo"));
+        assert_eq!(c.operations[1].operator, "cm");
+        assert_eq!(c.operations[1].operator.as_str(), "cm");
+        assert_eq!(format!("{}", c.operations[1].operator), "cm");
+        assert_eq!(OPERATORS.len(), 73);
+        // The match and the list agree, both ways.
+        for op in OPERATORS {
+            assert_eq!(standard_operator(op.as_bytes()), Some(op));
+        }
+        assert_eq!(standard_operator(b"foo"), None);
+        assert_eq!(standard_operator(b""), None);
     }
 
     #[test]

@@ -133,10 +133,24 @@ pub(crate) fn flate_decode(data: &[u8], cap: Cap) -> Result<Decoded> {
         && data[1] & 0x20 == 0;
     let body = if zlib_header { &data[2..] } else { data };
     let mut inflater = Decompress::new(false);
-    let mut out: Vec<u8> = Vec::new();
+    // Size the output from the input instead of doubling from nothing: a
+    // clipped decode knows exactly what it needs (an image's samples), but
+    // never more than deflate's ~1032:1 ceiling can produce from this input,
+    // so a short stream that claims a huge image allocates for what it holds;
+    // an open-ended decode starts at a typical ratio.
+    let initial = if cap.clip {
+        max.min(body.len().saturating_mul(1032).saturating_add(64))
+    } else {
+        body.len().saturating_mul(4).max(4096).min(max.saturating_add(1))
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(initial);
     loop {
         if out.len() > max {
             return cap.exceeded(out);
+        }
+        if cap.clip && out.len() == max {
+            // Everything the caller asked for is here.
+            return Ok((out, true));
         }
         if out.capacity() == out.len() {
             // Grow geometrically, but never reserve more than one byte past
@@ -538,29 +552,50 @@ fn unpredict(data: &[u8], predictor: i64, colors: i64, bpc: i64, columns: i64) -
 
 fn png_unpredict(data: &[u8], row_bytes: usize, bpp: usize) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(data.len());
+    // The row above the first is all zeros (PNG section 9.2); one zero row
+    // lets every filter run the same loop instead of testing for it per byte.
+    let zeros = vec![0u8; row_bytes];
     let mut prev_start: Option<usize> = None;
     for chunk in data.chunks(row_bytes + 1) {
         let Some((&tag, row)) = chunk.split_first() else { break };
         let start = out.len();
         out.extend_from_slice(row);
-        // The previous row is in `out`; a row shorter than `row_bytes` can
-        // only be the last one.
-        for i in 0..row.len() {
-            let left = if i >= bpp { out[start + i - bpp] } else { 0 };
-            let up = prev_start.map_or(0, |p| out[p + i]);
-            let up_left = match prev_start {
-                Some(p) if i >= bpp => out[p + i - bpp],
-                _ => 0,
-            };
-            let predicted = match tag {
-                1 => left,
-                2 => up,
-                // The sum of two bytes halved fits a byte.
-                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
-                4 => paeth(left, up, up_left),
-                _ => 0,
-            };
-            out[start + i] = out[start + i].wrapping_add(predicted);
+        let n = row.len();
+        let (head, cur) = out.split_at_mut(start);
+        let prev = match prev_start {
+            Some(p) => &head[p..p + n],
+            None => &zeros[..n],
+        };
+        // The filter is decided once per row, not once per byte.
+        match tag {
+            1 => {
+                for i in bpp.min(n)..n {
+                    cur[i] = cur[i].wrapping_add(cur[i - bpp]);
+                }
+            }
+            2 => {
+                for (c, u) in cur.iter_mut().zip(prev) {
+                    *c = c.wrapping_add(*u);
+                }
+            }
+            3 => {
+                for i in 0..n {
+                    let left = if i >= bpp { u16::from(cur[i - bpp]) } else { 0 };
+                    // The sum of two bytes halved fits a byte.
+                    cur[i] = cur[i].wrapping_add(((left + u16::from(prev[i])) / 2) as u8);
+                }
+            }
+            4 => {
+                for i in 0..bpp.min(n) {
+                    // Paeth with no left neighbour picks the byte above.
+                    cur[i] = cur[i].wrapping_add(prev[i]);
+                }
+                for i in bpp.min(n)..n {
+                    cur[i] = cur[i].wrapping_add(paeth(cur[i - bpp], prev[i], prev[i - bpp]));
+                }
+            }
+            // 0 is None; an unknown filter type predicts nothing, as before.
+            _ => {}
         }
         prev_start = Some(start);
     }
@@ -723,6 +758,59 @@ mod tests {
         );
         assert!(unpredict(&data, 15, 0, 8, 3).is_err());
         assert!(unpredict(&data, 15, 1, 8, i64::MAX).is_err());
+    }
+
+    /// The original per-byte unfilter, kept as the oracle for the per-row one.
+    fn png_unpredict_oracle(data: &[u8], row_bytes: usize, bpp: usize) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::with_capacity(data.len());
+        let mut prev_start: Option<usize> = None;
+        for chunk in data.chunks(row_bytes + 1) {
+            let Some((&tag, row)) = chunk.split_first() else { break };
+            let start = out.len();
+            out.extend_from_slice(row);
+            for i in 0..row.len() {
+                let left = if i >= bpp { out[start + i - bpp] } else { 0 };
+                let up = prev_start.map_or(0, |p| out[p + i]);
+                let up_left = match prev_start {
+                    Some(p) if i >= bpp => out[p + i - bpp],
+                    _ => 0,
+                };
+                let predicted = match tag {
+                    1 => left,
+                    2 => up,
+                    3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                    4 => paeth(left, up, up_left),
+                    _ => 0,
+                };
+                out[start + i] = out[start + i].wrapping_add(predicted);
+            }
+            prev_start = Some(start);
+        }
+        out
+    }
+
+    #[test]
+    fn png_unpredict_matches_the_per_byte_oracle() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for &(row_bytes, bpp) in &[(1usize, 1usize), (3, 1), (3, 3), (7, 2), (12, 3), (16, 4), (17, 4), (64, 8)] {
+            for rows in [1usize, 2, 5] {
+                let mut data = Vec::new();
+                for _ in 0..rows {
+                    data.push((next() % 6) as u8); // tags 0..=5, 5 being unknown
+                    data.extend((0..row_bytes).map(|_| next() as u8));
+                }
+                for cut in [data.len(), data.len().saturating_sub(1), data.len().saturating_sub(row_bytes / 2 + 1)] {
+                    let input = &data[..cut];
+                    assert_eq!(png_unpredict(input, row_bytes, bpp), png_unpredict_oracle(input, row_bytes, bpp), "{row_bytes}/{bpp}/{rows}/{cut}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -9,18 +9,39 @@ use crate::error::{syntax, Error, Result};
 use crate::object::{Blob, Dictionary, Object, ObjectId, Stream, StringFormat};
 use std::sync::Arc;
 
+const WHITESPACE: u8 = 1;
+const DELIMITER: u8 = 2;
+
+/// The lexical class of every byte: one load where the lexer's hottest
+/// loops (`skip_ws`, `token`) otherwise test two sets per byte.
+static CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    // White space (ISO 32000-1, table 1).
+    let ws = [0u8, 9, 10, 12, 13, 32];
+    let mut i = 0;
+    while i < ws.len() {
+        t[ws[i] as usize] = WHITESPACE;
+        i += 1;
+    }
+    // Delimiters (table 2).
+    let delims = *b"()<>[]{}/%";
+    let mut i = 0;
+    while i < delims.len() {
+        t[delims[i] as usize] = DELIMITER;
+        i += 1;
+    }
+    t
+};
+
 /// PDF white-space characters (ISO 32000-1, table 1).
-pub(crate) const fn is_whitespace(b: u8) -> bool {
-    matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
+#[inline]
+pub(crate) fn is_whitespace(b: u8) -> bool {
+    CLASS[usize::from(b)] == WHITESPACE
 }
 
-/// PDF delimiter characters (table 2).
-pub(crate) const fn is_delimiter(b: u8) -> bool {
-    matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
-}
-
-pub(crate) const fn is_regular(b: u8) -> bool {
-    !is_whitespace(b) && !is_delimiter(b)
+#[inline]
+pub(crate) fn is_regular(b: u8) -> bool {
+    CLASS[usize::from(b)] == 0
 }
 
 /// First position of `needle` in `hay` at or after `from`.
@@ -58,56 +79,79 @@ pub(crate) fn rfind(hay: &[u8], needle: &[u8], before: usize) -> Option<usize> {
 /// Accepts what writers produce in practice: a leading `+` or `-` (or
 /// several), `.5`, `5.`, and nothing else. No exponents: PDF has none, and
 /// `1e5` in a content stream is an operator-shaped token, not a number.
-pub(crate) fn parse_number(tok: &[u8]) -> Option<Object> {
+/// (The parser reads numbers through [`parse_number_prefix`]; this whole-token
+/// form is what the oracle test holds it to.)
+#[cfg(test)]
+fn parse_number(tok: &[u8]) -> Option<Object> {
+    match parse_number_prefix(tok) {
+        Some((n, len)) if len == tok.len() => Some(n),
+        _ => None,
+    }
+}
+
+/// The longest number-shaped prefix of `bytes` — signs, then digits with at
+/// most one dot — as a number, with the bytes it used; `None` without a
+/// digit. One pass: validate, accumulate the digits, and count the digits
+/// after the dot, where a token scan and a second parse used to read every
+/// number twice.
+pub(crate) fn parse_number_prefix(bytes: &[u8]) -> Option<(Object, usize)> {
     let mut i = 0;
     let mut negative = false;
-    while let Some(b @ (b'+' | b'-')) = tok.get(i) {
+    while let Some(b @ (b'+' | b'-')) = bytes.get(i) {
         negative ^= *b == b'-';
         i += 1;
     }
-    let body = &tok[i..];
-    if body.is_empty() {
-        return None;
-    }
-    let mut dots = 0;
-    let mut digits = 0;
-    for b in body {
-        match b {
-            b'0'..=b'9' => digits += 1,
-            b'.' => dots += 1,
-            _ => return None,
-        }
-    }
-    if digits == 0 || dots > 1 {
-        return None;
-    }
-    // The body is ASCII digits with at most one dot: valid UTF-8, and a
-    // grammar both parsers below accept.
-    let s = std::str::from_utf8(body).ok()?;
-    if dots == 0 {
-        if let Ok(v) = s.parse::<i64>() {
-            return Some(Object::Integer(if negative { -v } else { v }));
-        }
-    }
-    let v = s.parse::<f64>().ok()?;
-    Some(Object::Real(if negative { -v } else { v }))
-}
-
-/// Length of the longest prefix of `tok` that is shaped like a number:
-/// signs, then digits with at most one dot.
-fn numeric_prefix(tok: &[u8]) -> usize {
-    let mut i = tok.iter().take_while(|b| matches!(b, b'+' | b'-')).count();
+    let body_start = i;
+    let mut mantissa: u64 = 0;
+    let mut overflow = false;
+    let mut digits = 0usize;
+    let mut fraction_digits = 0usize;
     let mut dot = false;
-    while let Some(b) = tok.get(i) {
+    while let Some(&b) = bytes.get(i) {
         match b {
-            b'0'..=b'9' => {}
+            b'0'..=b'9' => {
+                digits += 1;
+                if dot {
+                    fraction_digits += 1;
+                }
+                match mantissa.checked_mul(10).and_then(|m| m.checked_add(u64::from(b - b'0'))) {
+                    Some(m) => mantissa = m,
+                    None => overflow = true,
+                }
+            }
             b'.' if !dot => dot = true,
             _ => break,
         }
         i += 1;
     }
-    i
+    if digits == 0 {
+        return None;
+    }
+    if !dot && !overflow {
+        if let Ok(v) = i64::try_from(mantissa) {
+            return Some((Object::Integer(if negative { -v } else { v }), i));
+        }
+    }
+    // Exact fast path: a mantissa below 2^53 and 10^k for k <= 22 are both
+    // exactly representable, so the IEEE division is correctly rounded —
+    // the same value `str::parse::<f64>` returns.
+    if !overflow && mantissa < (1 << 53) && fraction_digits < POW10.len() {
+        // Below 2^53: the conversion is exact.
+        #[allow(clippy::cast_precision_loss)]
+        let v = mantissa as f64 / POW10[fraction_digits];
+        return Some((Object::Real(if negative { -v } else { v }), i));
+    }
+    // ASCII digits with at most one dot: valid UTF-8, and a grammar the
+    // standard parser accepts.
+    let v = std::str::from_utf8(&bytes[body_start..i]).ok()?.parse::<f64>().ok()?;
+    Some((Object::Real(if negative { -v } else { v }), i))
 }
+
+/// 10^0 to 10^22: every power of ten that an f64 holds exactly.
+const POW10: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+    1e20, 1e21, 1e22,
+];
 
 const fn hex_value(b: u8) -> Option<u8> {
     match b {
@@ -233,8 +277,11 @@ impl<'a> Parser<'a> {
             }
             b']' | b'>' | b')' | b'{' | b'}' => syntax(start, "unexpected delimiter"),
             _ => {
-                let tok = self.token();
-                if let Some(n) = parse_number(tok) {
+                // A number ends where a number can no longer continue, as in
+                // pdf.js's lexer — also when it runs into the next token with
+                // no space (`20184endobj`).
+                if let Some((n, len)) = parse_number_prefix(&self.data[start..]) {
+                    self.pos = start + len;
                     if self.references {
                         if let Object::Integer(num) = n {
                             if let Some(id) = self.reference_tail(num) {
@@ -244,21 +291,11 @@ impl<'a> Parser<'a> {
                     }
                     return Ok(n);
                 }
-                match tok {
+                match self.token() {
                     b"true" => Ok(Object::Boolean(true)),
                     b"false" => Ok(Object::Boolean(false)),
                     b"null" => Ok(Object::Null),
                     _ => {
-                        // A number run into the next token with no space
-                        // (`20184endobj`): the number ends where a number
-                        // can no longer continue, as in pdf.js's lexer.
-                        let prefix = numeric_prefix(tok);
-                        if prefix > 0 && prefix < tok.len() {
-                            if let Some(n) = parse_number(&tok[..prefix]) {
-                                self.pos = start + prefix;
-                                return Ok(n);
-                            }
-                        }
                         self.pos = start;
                         syntax(start, "not an object")
                     }
@@ -313,7 +350,14 @@ impl<'a> Parser<'a> {
     fn literal_string(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         let mut depth = 1usize;
-        while let Some(b) = self.peek() {
+        loop {
+            // Copy the run of plain bytes up to the next byte that needs
+            // attention, in one slice instead of one push per byte.
+            let rest = self.data.get(self.pos..).unwrap_or(&[]);
+            let run = rest.iter().position(|b| matches!(b, b'(' | b')' | b'\\' | b'\r')).unwrap_or(rest.len());
+            out.extend_from_slice(&rest[..run]);
+            self.pos += run;
+            let Some(b) = self.peek() else { break };
             self.pos += 1;
             match b {
                 b'(' => {
@@ -611,6 +655,62 @@ mod tests {
         assert_eq!(parse(b"99999999999999999999"), Object::Real(1e20));
         assert!(Parser::new(b"inf", 0, 64).object().is_err());
         assert!(Parser::new(b"-", 0, 64).object().is_err());
+    }
+
+    /// The fast paths against the standard library's parsers, which the
+    /// previous implementation used for every number.
+    #[test]
+    fn numbers_match_the_standard_parsers() {
+        let oracle = |tok: &str| -> Option<Object> {
+            let body = tok.trim_start_matches(['+', '-']);
+            let negative = tok[..tok.len() - body.len()].bytes().filter(|b| *b == b'-').count() % 2 == 1;
+            if body.is_empty() || body.bytes().any(|b| !b.is_ascii_digit() && b != b'.') || body.matches('.').count() > 1 || !body.bytes().any(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            if !body.contains('.') {
+                if let Ok(v) = body.parse::<i64>() {
+                    return Some(Object::Integer(if negative { -v } else { v }));
+                }
+            }
+            let v = body.parse::<f64>().ok()?;
+            Some(Object::Real(if negative { -v } else { v }))
+        };
+        let mut cases: Vec<String> = [
+            "0", "-0", "7", "+7", "--7", "-+-7", "007", "1.", ".1", "-.1", "0.5", "612.000", "3.14159", "123456.789",
+            "0.1", "0.2", "0.3", "1e5", ".", "-.", "1..2", "9223372036854775807", "9223372036854775808",
+            "-9223372036854775808", "18446744073709551615", "18446744073709551616", "9007199254740993",
+            "9007199254740993.0", "0.0000000000000000000001", "0.00000000000000000000001", "1234567890123456.7",
+            "99999999999999999999.5",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let int = state % 10_000_000_000;
+            let frac_len = (state >> 40) % 25;
+            let mut s = format!("{int}");
+            if frac_len > 0 {
+                let frac = format!("{:024}", state >> 20);
+                s.push('.');
+                s.push_str(&frac[..frac_len as usize]);
+            }
+            if state & 1 == 1 {
+                s.insert(0, '-');
+            }
+            cases.push(s);
+        }
+        for c in &cases {
+            let ours = parse_number(c.as_bytes());
+            let theirs = oracle(c);
+            match (&ours, &theirs) {
+                (Some(Object::Real(a)), Some(Object::Real(b))) => assert_eq!(a.to_bits(), b.to_bits(), "{c}"),
+                _ => assert_eq!(ours, theirs, "{c}"),
+            }
+        }
     }
 
     #[test]

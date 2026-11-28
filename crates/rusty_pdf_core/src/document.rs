@@ -7,6 +7,7 @@ use crate::object::{Blob, Dictionary, Object, ObjectId, Stream, NULL};
 use crate::parser::{find, Parser};
 use crate::xref::{self, Loc};
 use crate::Limits;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -91,6 +92,8 @@ pub struct Document {
     object_streams: Mutex<BTreeMap<u32, Arc<ObjectStream>>>,
     object_stream_bytes: AtomicU64,
     pages: OnceLock<Vec<ObjectId>>,
+    /// Text decoding per font object, shared by every page that uses it.
+    font_text: Mutex<BTreeMap<u32, Arc<crate::textlayer::FontText>>>,
     /// Object numbers changed, added or deleted since loading.
     pub(crate) dirty: BTreeSet<u32>,
     pub(crate) deleted: BTreeSet<u32>,
@@ -168,6 +171,7 @@ impl Document {
             object_streams: Mutex::new(BTreeMap::new()),
             object_stream_bytes: AtomicU64::new(0),
             pages: OnceLock::new(),
+            font_text: Mutex::new(BTreeMap::new()),
             dirty: BTreeSet::new(),
             deleted: BTreeSet::new(),
         }
@@ -533,6 +537,26 @@ impl Document {
         Ok(stream)
     }
 
+    /// The text decoding of font object `id`, built by `make` from the font
+    /// dictionary the first time any page asks.
+    pub(crate) fn font_text(
+        &self,
+        id: ObjectId,
+        make: impl FnOnce(&Dictionary) -> crate::textlayer::FontText,
+    ) -> Arc<crate::textlayer::FontText> {
+        let cached = self.font_text.lock().ok().and_then(|m| m.get(&id.0).cloned());
+        if let Some(t) = cached {
+            return t;
+        }
+        // Built outside the lock: decoding a font resolves objects, which
+        // may take other locks.
+        let built = Arc::new(self.get_dictionary(id).map(make).unwrap_or_default());
+        if let Ok(mut m) = self.font_text.lock() {
+            m.entry(id.0).or_insert_with(|| Arc::clone(&built));
+        }
+        built
+    }
+
     fn lock_object_streams(&self) -> std::sync::MutexGuard<'_, BTreeMap<u32, Arc<ObjectStream>>> {
         // The map is only ever inserted into; a panic elsewhere while it was
         // held cannot leave it inconsistent.
@@ -542,32 +566,33 @@ impl Document {
     // ------------------------------------------------------------ streams
 
     /// The stream's filter chain, outermost first, with each filter's decode
-    /// parameters (references resolved).
-    pub(crate) fn filter_chain(&self, dict: &Dictionary) -> Result<Vec<(Vec<u8>, Option<Dictionary>)>> {
+    /// parameters. Names and parameters are borrowed from the document; a
+    /// parameter dictionary is copied only when it holds references that
+    /// had to be resolved.
+    pub(crate) fn filter_chain<'a>(&'a self, dict: &'a Dictionary) -> Result<Vec<FilterStep<'a>>> {
         // `/F` and `/DP` are the inline-image spellings.
-        let entry = |long: &[u8], short: &[u8]| -> Result<&Object> {
+        let entry = |long: &[u8], short: &[u8]| -> Result<&'a Object> {
             match self.lookup(dict, long)? {
                 Object::Null => self.lookup(dict, short),
                 o => Ok(o),
             }
         };
-        let names: Vec<Vec<u8>> = match entry(b"Filter", b"F")? {
-            Object::Name(n) => vec![n.clone()],
+        let mut chain: Vec<FilterStep<'a>> = Vec::new();
+        match entry(b"Filter", b"F")? {
+            Object::Name(n) => chain.push((n.as_slice(), None)),
             Object::Array(a) => {
-                let mut names = Vec::with_capacity(a.len().min(16));
-                for item in a {
-                    names.push(self.resolve(item)?.as_name()?.to_vec());
+                if a.len() > 16 {
+                    return Err(Error::Limit { what: "filters on one stream", limit: 16 });
                 }
-                names
+                chain.reserve_exact(a.len());
+                for item in a {
+                    chain.push((self.resolve(item)?.as_name()?, None));
+                }
             }
-            _ => Vec::new(),
-        };
-        if names.len() > 16 {
-            return Err(Error::Limit { what: "filters on one stream", limit: 16 });
+            _ => return Ok(chain),
         }
         let parms = entry(b"DecodeParms", b"DP")?;
-        let mut chain = Vec::with_capacity(names.len());
-        for (i, name) in names.into_iter().enumerate() {
+        for (i, step) in chain.iter_mut().enumerate() {
             let p = match parms {
                 Object::Dictionary(d) if i == 0 => Some(d),
                 Object::Array(a) => match a.get(i) {
@@ -576,7 +601,13 @@ impl Document {
                 },
                 _ => None,
             };
-            chain.push((name, p.map(|d| self.resolved_copy(d, 0))));
+            step.1 = p.map(|d| {
+                if d.iter().any(|(_, v)| matches!(v, Object::Reference(_))) {
+                    Cow::Owned(self.resolved_copy(d, 0))
+                } else {
+                    Cow::Borrowed(d)
+                }
+            });
         }
         Ok(chain)
     }
@@ -586,35 +617,29 @@ impl Document {
     ///
     /// `cap` bounds the result. Intermediate results of a filter chain are
     /// bounded by [`Limits::max_stream_bytes`].
-    pub(crate) fn decode_partial(&self, stream: &Stream, cap: Cap) -> Result<PartialDecode> {
+    ///
+    /// Data no filter changed (an unfiltered stream, or the input of an image
+    /// codec) is borrowed, not copied.
+    pub(crate) fn decode_partial<'a>(&'a self, stream: &'a Stream, cap: Cap) -> Result<PartialDecode<'a>> {
         let chain = self.filter_chain(&stream.dict)?;
         let plain_filters = chain.iter().take_while(|(name, _)| !filters::is_image_filter(name)).count();
-        let mut data: Option<Vec<u8>> = None;
+        let mut data: Cow<'a, [u8]> = Cow::Borrowed(stream.raw());
         let mut complete = true;
         for (i, (name, parms)) in chain.into_iter().enumerate() {
-            if filters::is_image_filter(&name) {
-                let data = data.unwrap_or_else(|| stream.raw().to_vec());
+            if filters::is_image_filter(name) {
                 return Ok(PartialDecode { data, complete, image: Some((name, parms)) });
             }
-            let input = data.as_deref().unwrap_or_else(|| stream.raw());
             let step = if i + 1 == plain_filters { cap } else { Cap::strict(self.limits.max_stream_bytes) };
-            let (out, whole) = filters::decode(&name, parms.as_ref(), input, step)?;
+            let (out, whole) = filters::decode(name, parms.as_deref(), &data, step)?;
             complete &= whole;
-            data = Some(out);
+            data = Cow::Owned(out);
         }
-        let data = match data {
-            Some(d) => d,
-            None => {
-                let raw = stream.raw();
-                if raw.len() <= cap.max {
-                    raw.to_vec()
-                } else if cap.clip {
-                    raw[..cap.max].to_vec()
-                } else {
-                    return Err(Error::Limit { what: "decoded stream size", limit: cap.max as u64 });
-                }
+        if plain_filters == 0 && data.len() > cap.max {
+            if !cap.clip {
+                return Err(Error::Limit { what: "decoded stream size", limit: cap.max as u64 });
             }
-        };
+            data = Cow::Borrowed(&stream.raw()[..cap.max]);
+        }
         Ok(PartialDecode { data, complete, image: None })
     }
 
@@ -643,8 +668,8 @@ impl Document {
     pub fn decode_stream_lenient(&self, stream: &Stream, max: usize) -> Result<(Vec<u8>, bool)> {
         let partial = self.decode_partial(stream, Cap::strict(max))?;
         match partial.image {
-            Some((name, _)) => Err(Error::UnsupportedFilter(String::from_utf8_lossy(&name).into_owned())),
-            None => Ok((partial.data, partial.complete)),
+            Some((name, _)) => Err(Error::UnsupportedFilter(String::from_utf8_lossy(name).into_owned())),
+            None => Ok((partial.data.into_owned(), partial.complete)),
         }
     }
 
@@ -699,6 +724,7 @@ impl Document {
         self.dirty.insert(id.0);
         self.deleted.remove(&id.0);
         self.pages = OnceLock::new();
+        self.font_text = Mutex::new(BTreeMap::new());
     }
 
     /// The object with this id, for changing in place. The object counts as
@@ -707,6 +733,7 @@ impl Document {
         self.load_object(id.0, 0)?;
         self.dirty.insert(id.0);
         self.pages = OnceLock::new();
+        self.font_text = Mutex::new(BTreeMap::new());
         let slot = self.slots.get_mut(&id.0).ok_or(Error::MissingObject(id))?;
         slot.loc = SlotLoc::Memory;
         slot.cell.get_mut().ok_or(Error::MissingObject(id))
@@ -718,6 +745,7 @@ impl Document {
         self.dirty.remove(&id.0);
         self.deleted.insert(id.0);
         self.pages = OnceLock::new();
+        self.font_text = Mutex::new(BTreeMap::new());
         slot.cell.into_inner()
     }
 
@@ -759,10 +787,13 @@ impl Default for Document {
     }
 }
 
+/// One filter of a chain: its name and decode parameters.
+pub(crate) type FilterStep<'a> = (&'a [u8], Option<Cow<'a, Dictionary>>);
+
 /// What [`Document::decode_partial`] produced.
-pub(crate) struct PartialDecode {
-    pub(crate) data: Vec<u8>,
+pub(crate) struct PartialDecode<'a> {
+    pub(crate) data: Cow<'a, [u8]>,
     pub(crate) complete: bool,
     /// The image codec still to run, with its parameters.
-    pub(crate) image: Option<(Vec<u8>, Option<Dictionary>)>,
+    pub(crate) image: Option<FilterStep<'a>>,
 }

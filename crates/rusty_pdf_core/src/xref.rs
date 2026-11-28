@@ -37,36 +37,33 @@ pub(crate) struct Xref {
 /// first word on an object number is the last word.
 #[derive(Debug, Default)]
 pub(crate) struct Building {
-    entries: BTreeMap<u32, (u16, Loc)>,
-    /// Numbers a newer section marked free. An older section's entry for
-    /// one of these describes an object that has since been deleted.
-    freed: BTreeSet<u32>,
+    /// `None` for a number a newer section marked free: an older section's
+    /// entry for it describes an object that has since been deleted. One map
+    /// for both, so each entry costs one search, not three.
+    entries: BTreeMap<u32, Option<(u16, Loc)>>,
 }
 
 impl Building {
     /// Record what a section says about `num`: a location, or `None` for a
     /// free entry. Ignored when a newer section already spoke.
     fn add(&mut self, num: u32, entry: Option<(u16, Loc)>, limits: &Limits) -> Result<()> {
-        if self.entries.contains_key(&num) || self.freed.contains(&num) {
-            return Ok(());
-        }
-        match entry {
-            Some(e) => {
-                self.entries.insert(num, e);
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.entries.entry(num) {
+            slot.insert(entry);
+            if self.entries.len() > limits.max_objects {
+                return Err(Error::Limit { what: "object count", limit: limits.max_objects as u64 });
             }
-            None => {
-                self.freed.insert(num);
-            }
-        }
-        if self.entries.len() + self.freed.len() > limits.max_objects {
-            return Err(Error::Limit { what: "object count", limit: limits.max_objects as u64 });
         }
         Ok(())
     }
 
+    /// The live entries, freed numbers dropped.
+    fn finish(self) -> BTreeMap<u32, (u16, Loc)> {
+        self.entries.into_iter().filter_map(|(n, e)| e.map(|e| (n, e))).collect()
+    }
+
     #[cfg(test)]
     fn get(&self, num: u32) -> Option<&(u16, Loc)> {
-        self.entries.get(&num)
+        self.entries.get(&num).and_then(Option::as_ref)
     }
 }
 
@@ -135,7 +132,7 @@ pub(crate) fn read(data: &Arc<[u8]>, limits: &Limits) -> Result<Xref> {
     if !xref.trailer.has(b"Root") {
         return xref_error("trailer has no /Root");
     }
-    xref.entries = table.entries;
+    xref.entries = table.finish();
     Ok(xref)
 }
 
@@ -212,7 +209,7 @@ fn read_stream(data: &Arc<[u8]>, offset: usize, table: &mut Building, limits: &L
 
 /// Decode a cross-reference stream's entries into `table`.
 fn add_stream_entries(dict: &Dictionary, raw: &[u8], table: &mut Building, limits: &Limits) -> Result<()> {
-    let mut bytes = raw.to_vec();
+    let mut bytes: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Borrowed(raw);
     let names: Vec<&[u8]> = match dict.get(b"Filter") {
         Some(Object::Name(n)) => vec![n],
         Some(Object::Array(a)) => a.iter().filter_map(|o| o.as_name().ok()).collect(),
@@ -224,7 +221,7 @@ fn add_stream_entries(dict: &Dictionary, raw: &[u8], table: &mut Building, limit
             Some(Object::Array(a)) => a.get(i).and_then(|o| o.as_dict().ok()),
             _ => None,
         };
-        bytes = filters::decode(name, parms, &bytes, filters::Cap::strict(limits.max_xref_stream_bytes))?.0;
+        bytes = std::borrow::Cow::Owned(filters::decode(name, parms, &bytes, filters::Cap::strict(limits.max_xref_stream_bytes))?.0);
     }
 
     let widths: Vec<usize> = dict

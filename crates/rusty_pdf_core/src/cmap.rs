@@ -130,17 +130,27 @@ impl ToUnicode {
     /// The text for the code of `len` bytes with value `code`.
     #[must_use]
     pub fn lookup(&self, len: usize, code: u32) -> Option<String> {
+        let mut out = String::new();
+        self.lookup_into(len, code, &mut out).then_some(out)
+    }
+
+    /// Append the text for a code to `out`; `false` when the map has none.
+    /// Allocates nothing beyond `out`'s own growth.
+    pub fn lookup_into(&self, len: usize, code: u32, out: &mut String) -> bool {
         if let Some(s) = self.chars.get(&(len, code)) {
-            return Some(s.clone());
+            out.push_str(s);
+            return true;
         }
-        let (_, lo, _, base) = self.ranges.iter().find(|(n, lo, hi, _)| *n == len && (*lo..=*hi).contains(&code))?;
-        let mut text = base.clone();
-        if let Some(last) = text.last_mut() {
-            // The offset is at most the range width; wrapping keeps a
-            // malformed range from panicking.
-            *last = last.wrapping_add(u16::try_from(code - lo).unwrap_or(0));
-        }
-        Some(utf16_text(&text))
+        let Some((_, lo, _, base)) = self.ranges.iter().find(|(n, lo, hi, _)| *n == len && (*lo..=*hi).contains(&code)) else {
+            return false;
+        };
+        // The offset is at most the range width; wrapping keeps a malformed
+        // range from panicking.
+        let offset = u16::try_from(code - lo).unwrap_or(0);
+        let last = base.len().saturating_sub(1);
+        let units = base.iter().enumerate().map(|(i, u)| if i == last { u.wrapping_add(offset) } else { *u });
+        out.extend(char::decode_utf16(units).map(|r| r.unwrap_or('\u{FFFD}')));
+        true
     }
 
     /// How many bytes the code starting `bytes` takes. With no code-space

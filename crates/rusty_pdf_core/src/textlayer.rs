@@ -14,6 +14,7 @@ use crate::error::Result;
 use crate::object::{Dictionary, Object};
 use crate::page::Page;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// WinAnsiEncoding bytes 0x80 to 0x9F (Windows-1252). Unassigned bytes are
 /// `\0`.
@@ -155,9 +156,14 @@ fn base_encoding(name: &[u8], b: u8) -> Option<char> {
     }
 }
 
-/// How one font turns string bytes into text.
+/// How one font turns string bytes into text. Built once per font object
+/// and kept by the document, so pages that share a font share the work.
 #[derive(Debug, Clone, Default)]
-struct FontText {
+pub(crate) struct FontText {
+    /// For a simple (one-byte) font: the text of every byte value, resolved
+    /// once through `ToUnicode`, `/Differences` and the base encoding, so a
+    /// string decodes with one index per byte.
+    simple: Vec<Box<str>>,
     to_unicode: Option<ToUnicode>,
     /// Composite (Type 0) font: codes are multi-byte.
     composite: bool,
@@ -206,17 +212,41 @@ impl FontText {
             }
             _ => {}
         }
+        if !out.composite {
+            out.simple = (0..=255u8)
+                .map(|b| {
+                    let mut text = String::new();
+                    out.decode_byte(b, &mut text);
+                    text.into_boxed_str()
+                })
+                .collect();
+        }
         out
     }
 
+    /// The text of one byte of a simple font, the way `decode` resolved it
+    /// before the table existed: `ToUnicode` first, then the encoding.
+    fn decode_byte(&self, b: u8, out: &mut String) {
+        let mapped = self.to_unicode.as_ref().is_some_and(|map| map.lookup_into(1, u32::from(b), out));
+        if !mapped {
+            self.decode_simple(b, out);
+        }
+    }
+
     fn decode(&self, bytes: &[u8], out: &mut String) {
+        if !self.composite && self.simple.len() == 256 {
+            for b in bytes {
+                out.push_str(&self.simple[usize::from(*b)]);
+            }
+            return;
+        }
         if let Some(map) = &self.to_unicode {
             let mut i = 0;
             while i < bytes.len() {
                 let n = if self.composite { map.code_length(&bytes[i..]).max(2).min(bytes.len() - i) } else { 1 };
                 let code = bytes[i..i + n].iter().fold(0u32, |a, b| a << 8 | u32::from(*b));
-                if let Some(text) = map.lookup(n, code) {
-                    out.push_str(&text);
+                if map.lookup_into(n, code, out) {
+                    // Appended in place.
                 } else if !self.composite {
                     self.decode_simple(bytes[i], out);
                 }
@@ -254,8 +284,10 @@ impl Page<'_> {
         let data = self.content(max)?;
         let content = Content::parse_with(&data, doc.limits())?;
         let fonts = self.resources().and_then(|r| doc.lookup_dict(r, b"Font"));
-        let mut cache: BTreeMap<Vec<u8>, FontText> = BTreeMap::new();
-        let mut current: Option<Vec<u8>> = None;
+        let mut cache: BTreeMap<Vec<u8>, Arc<FontText>> = BTreeMap::new();
+        // The current font itself, not its name: a string decodes without a
+        // name clone per `Tf` or a map search per string.
+        let mut current: Option<Arc<FontText>> = None;
         let mut out = String::new();
         let newline = |out: &mut String| {
             if !out.is_empty() && !out.ends_with('\n') {
@@ -266,15 +298,25 @@ impl Page<'_> {
             match op.operator.as_str() {
                 "Tf" => {
                     if let Some(Object::Name(name)) = op.operands.first() {
-                        if !cache.contains_key(name) {
-                            let font = fonts
-                                .and_then(|f| f.get(name))
-                                .and_then(|f| doc.resolve(f).ok())
-                                .and_then(|f| f.as_dict().ok());
-                            let text = font.map(|f| FontText::new(doc, f)).unwrap_or_default();
-                            cache.insert(name.clone(), text);
+                        if let Some(text) = cache.get(name) {
+                            current = Some(Arc::clone(text));
+                        } else {
+                            let text = match fonts.and_then(|f| f.get(name)) {
+                                // A font object: decoded once per document.
+                                Some(Object::Reference(id)) => doc.font_text(*id, |d| FontText::new(doc, d)),
+                                // An inline font dictionary (rare): this page only.
+                                Some(o) => Arc::new(
+                                    doc.resolve(o)
+                                        .ok()
+                                        .and_then(|f| f.as_dict().ok())
+                                        .map(|f| FontText::new(doc, f))
+                                        .unwrap_or_default(),
+                                ),
+                                None => Arc::default(),
+                            };
+                            cache.insert(name.clone(), Arc::clone(&text));
+                            current = Some(text);
                         }
-                        current = Some(name.clone());
                     }
                 }
                 "T*" => newline(&mut out),
@@ -289,8 +331,7 @@ impl Page<'_> {
                     if matches!(op.operator.as_str(), "'" | "\"") {
                         newline(&mut out);
                     }
-                    let font = current.as_ref().and_then(|n| cache.get(n));
-                    let Some(font) = font else { continue };
+                    let Some(font) = current.as_deref() else { continue };
                     match op.operands.last() {
                         Some(Object::String(s, _)) => font.decode(s, &mut out),
                         Some(Object::Array(items)) => {

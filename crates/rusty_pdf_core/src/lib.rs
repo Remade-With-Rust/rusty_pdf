@@ -58,7 +58,7 @@ mod writer;
 mod xref;
 
 pub use cmap::ToUnicode;
-pub use content::{Content, Operation};
+pub use content::{Content, Operation, Operator};
 pub use document::{Document, LoadOptions};
 pub use error::{Error, Result};
 pub use filters::flate_encode;

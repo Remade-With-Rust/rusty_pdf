@@ -139,30 +139,38 @@ fn pad_password(password: &[u8]) -> [u8; 32] {
 
 /// Algorithm 2.B: the revision 6 hash.
 fn hash_r6(password: &[u8], salt: &[u8], udata: &[u8]) -> [u8; 32] {
-    let mut k: Vec<u8> = Sha256::new()
-        .chain_update(password)
-        .chain_update(salt)
-        .chain_update(udata)
-        .finalize()
-        .to_vec();
+    // K lives in a fixed buffer (a SHA-2 digest is 32, 48 or 64 bytes) and K1
+    // in one vector reused by every round: the 64+ rounds allocate once.
+    let mut k = [0u8; 64];
+    let mut k_len = 32;
+    k[..32].copy_from_slice(&Sha256::new().chain_update(password).chain_update(salt).chain_update(udata).finalize());
+    let mut k1: Vec<u8> = Vec::with_capacity((password.len() + 64 + udata.len()) * 64);
     let mut round = 0u32;
     loop {
-        let unit_len = password.len() + k.len() + udata.len();
-        let mut k1 = Vec::with_capacity(unit_len * 64);
+        k1.clear();
         for _ in 0..64 {
             k1.extend_from_slice(password);
-            k1.extend_from_slice(&k);
+            k1.extend_from_slice(&k[..k_len]);
             k1.extend_from_slice(udata);
         }
-        // `k` is a SHA-2 digest: at least 32 bytes. `unit_len * 64` is a
+        // `k` holds at least 32 bytes. The repeated unit times 64 is a
         // multiple of 16, so the encryption cannot fail on length.
-        let (key, iv) = (k[..16].to_vec(), k[16..32].to_vec());
-        aes_cbc_encrypt(&key, &iv, &mut k1);
+        let (key, iv) = (&k[..16], &k[16..32]);
+        aes_cbc_encrypt(key, iv, &mut k1);
         let modulus: u32 = k1[..16].iter().map(|b| u32::from(*b)).sum::<u32>() % 3;
-        k = match modulus {
-            0 => Sha256::digest(&k1).to_vec(),
-            1 => Sha384::digest(&k1).to_vec(),
-            _ => Sha512::digest(&k1).to_vec(),
+        k_len = match modulus {
+            0 => {
+                k[..32].copy_from_slice(&Sha256::digest(&k1));
+                32
+            }
+            1 => {
+                k[..48].copy_from_slice(&Sha384::digest(&k1));
+                48
+            }
+            _ => {
+                k.copy_from_slice(&Sha512::digest(&k1));
+                64
+            }
         };
         round += 1;
         let last = u32::from(k1.last().copied().unwrap_or(0));

@@ -614,8 +614,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d7514e8cdc80a7e2210bb7052421c0f057bce2509126f724ecc0ebbfdf778fc"
 
 [[package]]
+name = "rusty_pdf_bench"
+version = "0.0.0"
+dependencies = [
+ "rusty_jpeg",
+ "rusty_pdf_core",
+]
+
+[[package]]
 name = "rusty_pdf_core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "cbc",

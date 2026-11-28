@@ -1,6 +1,6 @@
 [package]
 name = "rusty_pdf_core"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pure-Rust PDF reader core: objects, classic and stream cross-reference tables, object streams, incremental updates, broken-xref repair, RC4 and AES-128/256 decryption, stream filters, page tree, content streams, editing and save. Hostile input errors or stays bounded. No C, no unsafe."
 readme = "README.md"
 keywords = ["pdf", "parser", "reader", "document"]
@@ -10,16 +10,22 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-include = ["/LICENSE-MIT", "/LICENSE-APACHE", "/README.md", "/src/"]
+include = ["/LICENSE-MIT", "/LICENSE-APACHE", "/README.md", "/CHANGELOG.md", "/src/"]
 
 [features]
-default = ["dct", "jpx", "jbig2", "ccitt"]
+default = ["dct", "jpx", "jbig2", "ccitt", "inflate-simd"]
 # Image filters. Each pulls one house decoder; a build that only walks objects
 # can turn them all off and carry Flate alone.
 dct = ["dep:rusty_jpeg"]
 jpx = ["dep:rusty_jpx"]
 jbig2 = ["dep:rusty_jbig2"]
 ccitt = ["dep:rusty_tiff"]
+# zlib-rs's AVX2 inflate loop and window copies are selected by runtime CPU
+# detection, which zlib-rs only compiles in with its `std` feature. flate2
+# turns that on through `runtime_detection`, one of the defaults that
+# `default-features = false` drops; without this feature every Flate stream
+# inflates on the scalar path on every CPU. Output is identical either way.
+inflate-simd = ["flate2/runtime_detection"]
 
 [dependencies]
 aes = "0.9.2"

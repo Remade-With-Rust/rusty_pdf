@@ -220,6 +220,25 @@ impl<'a> Page<'a> {
     /// could be decoded, with `false` for "not complete".
     pub fn content_lenient(&self, max: usize) -> Result<(Vec<u8>, bool)> {
         let contents = self.doc.lookup(self.dict, b"Contents")?;
+        // One stream (the common case): its decoded buffer is the content,
+        // with the separator appended, and nothing is copied into a join.
+        let single = match contents {
+            Object::Array(parts) if parts.len() == 1 => Some(&parts[0]),
+            Object::Array(_) => None,
+            other => Some(other),
+        };
+        if let Some(part) = single {
+            return match self.doc.resolve(part)? {
+                Object::Stream(s) => {
+                    let (mut data, complete) = self.doc.decode_stream_lenient(s, max)?;
+                    if data.len() < max {
+                        data.push(b'\n');
+                    }
+                    Ok((data, complete))
+                }
+                _ => Ok((Vec::new(), true)),
+            };
+        }
         let mut out = Vec::new();
         let mut complete = true;
         let mut append = |o: &Object| -> Result<()> {

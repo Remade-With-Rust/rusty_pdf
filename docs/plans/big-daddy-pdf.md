@@ -9,7 +9,11 @@ decodes all stream filters including the four image codecs; and offers pages, co
 layer, image decoding, editing, and incremental and full saves. On the pinned pdf.js corpus it
 opens 986 of 989 files with no panics and no timeouts (README has the table).
 
-`rusty_pdf_core` 0.1.0 is on crates.io and the repository is public. FFAI's trial port of
+`rusty_pdf_core` 0.2.0 is on crates.io and the repository is public. 0.2.0 is the
+performance release (see the crate's CHANGELOG): SIMD inflate actually reachable, half the
+allocations, and instruction counts down 22-82% per workload, output byte-identical. The
+measurement tools it was done with are `bench/` (oracle, allocation census, timed and
+callgrind workloads), `scripts/abba.ps1` and `scripts/ir.sh`. FFAI's trial port of
 `ffai-media/src/pdf.rs` passed its 12 tests; its diff of composited pages over the corpus found
 one bug here (JPEG 2000 palette indexes, fixed before release) and eight differences where the
 old lopdf path was wrong. Open phase 1 gate items: FFAI's port merged from crates.io, `qpdf
