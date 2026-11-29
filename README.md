@@ -1,3 +1,7 @@
+### In The Wild with 75 Active Installs
+
+FREE RAG Converter Online -- <a href="https://RAGconverter.com">RAGconverter.com</a>
+
 # rusty_pdf
 
 One pure-Rust workspace for the whole PDF stack: read and edit, render, and
