@@ -10,9 +10,16 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Remade-With-Rust/rusty_pdf"
 authors = ["Mata Network <https://www.mata.network>"]
 
-# Requirements are written by `cargo add`, never copied from a document;
-# `Cargo.lock` is what pins a build.
-[workspace.dependencies]
+# rusty_pdf_core calls rusty_zlib directly. This patch moves the OTHER flate2
+# users in the graph (rusty_tiff's Deflate, lopdf in the parity oracle) onto
+# the same rusty_zlib through its `zlib-rs` 0.6.9 shim, so the workspace links
+# one inflate. Keep the tag equal to the rusty_zlib version the core uses.
+# Verify: cargo tree -e normal,features -i rusty_zlib
+[patch.crates-io]
+zlib-rs = { git = "https://github.com/Remade-With-Rust/rusty_zlib", tag = "v0.1.4" }
+# The shim depends on rusty_zlib by path inside that repository, so without
+# this the core's crates.io rusty_zlib and the shim's git one are two copies.
+rusty_zlib = { git = "https://github.com/Remade-With-Rust/rusty_zlib", tag = "v0.1.4" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

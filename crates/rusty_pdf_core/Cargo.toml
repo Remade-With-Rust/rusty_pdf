@@ -1,6 +1,6 @@
 [package]
 name = "rusty_pdf_core"
-version = "0.2.0"
+version = "0.2.1"
 description = "Pure-Rust PDF reader core: objects, classic and stream cross-reference tables, object streams, incremental updates, broken-xref repair, RC4 and AES-128/256 decryption, stream filters, page tree, content streams, editing and save. Hostile input errors or stays bounded. No C, no unsafe."
 readme = "README.md"
 keywords = ["pdf", "parser", "reader", "document"]
@@ -20,23 +20,22 @@ dct = ["dep:rusty_jpeg"]
 jpx = ["dep:rusty_jpx"]
 jbig2 = ["dep:rusty_jbig2"]
 ccitt = ["dep:rusty_tiff"]
-# zlib-rs's AVX2 inflate loop and window copies are selected by runtime CPU
-# detection, which zlib-rs only compiles in with its `std` feature. flate2
-# turns that on through `runtime_detection`, one of the defaults that
-# `default-features = false` drops; without this feature every Flate stream
-# inflates on the scalar path on every CPU. Output is identical either way.
-inflate-simd = ["flate2/runtime_detection"]
+# Kept so builds that name it still resolve; it no longer does anything.
+# Flate runs on rusty_zlib, whose runtime CPU detection (AVX2, NEON, ...) is
+# compiled in without `std` and without any feature. Under flate2 + zlib-rs this
+# switch was what made the SIMD inflate reachable at all.
+inflate-simd = []
 
 [dependencies]
 aes = "0.9.2"
 cbc = "0.2.1"
-flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 md-5 = "0.11.0"
 rc4 = "0.2.0"
 rusty_jbig2 = { version = "0.1.1", optional = true }
-rusty_jpeg = { version = "0.4.15", optional = true }
-rusty_jpx = { version = "0.1.1", optional = true }
-rusty_tiff = { version = "0.1.9", default-features = false, optional = true }
+rusty_jpeg = { version = "0.5.2", optional = true }
+rusty_jpx = { version = "0.1.2", optional = true }
+rusty_tiff = { version = "0.1.13", default-features = false, optional = true }
+rusty_zlib = { version = "0.1.4", default-features = false, features = ["rust-allocator"] }
 sha2 = "0.11.0"
 stringprep = "0.1.5"
 

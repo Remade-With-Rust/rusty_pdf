@@ -10,9 +10,10 @@ repository.workspace = true
 authors.workspace = true
 
 # This crate links rusty_pdf_core and NOTHING that could re-enable a SIMD
-# switch through feature unification. (The parity crate cannot host it: lopdf
-# pulls flate2's defaults, whose `runtime_detection` turns zlib-rs `std` back
-# on, so a "scalar" inflate arm built there runs AVX2.)
+# switch through feature unification. (The parity crate cannot host it: it
+# links lopdf and the upstream stacks.) `inflate-simd` is a no-op since Flate
+# moved to rusty_zlib, which detects the CPU with no feature; it stays so old
+# arm recipes still build.
 [features]
 default = ["inflate-simd"]
 inflate-simd = ["rusty_pdf_core/inflate-simd"]
@@ -20,7 +21,7 @@ jpeg-scalar = ["dep:rusty_jpeg", "rusty_jpeg/platform_independent"]
 
 [dependencies]
 rusty_pdf_core = { path = "../crates/rusty_pdf_core", default-features = false, features = ["dct", "jpx", "jbig2", "ccitt"] }
-rusty_jpeg = { version = "0.4.15", optional = true }
+rusty_jpeg = { version = "0.5.2", optional = true }
 
 # Not the workspace lints: those forbid `unsafe`, and the counting allocator
 # (a `GlobalAlloc`, which only a deliverable may install) needs one allowed impl.

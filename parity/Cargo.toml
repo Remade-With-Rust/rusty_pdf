@@ -18,5 +18,6 @@ workspace = true
 
 [dev-dependencies]
 fax = "0.3.0"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 hayro-ccitt = "0.3.0"
-rusty_jpx = "0.1.1"
+rusty_jpx = "0.1.2"

@@ -104,6 +104,42 @@ pub struct Image {
     pub alpha: Option<Vec<u8>>,
 }
 
+/// An image from [`Document::decode_image_lenient`], with what was decoded
+/// around to produce it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LenientImage {
+    /// The image. Where damage was concealed, those samples are a stand-in
+    /// (zero, or a codec's neutral value), not the picture.
+    pub image: Image,
+    /// One line per concealment, in the order found: data that ended early
+    /// or could not be read, and what stands in for it. Empty when the
+    /// image decoded whole, exactly as the strict decode would.
+    pub concealed: Vec<String>,
+    /// One line per kind of damage that was decoded through rather than
+    /// filled: every pixel comes from the data, but the data was damaged, so
+    /// some may be wrong (a JPEG with out-of-range coefficients, or one whose
+    /// missing Huffman table was replaced by the standard one). The strict
+    /// decode accepts these images too; this says what to distrust.
+    pub damaged: Vec<String>,
+}
+
+impl LenientImage {
+    /// Whether the image decoded whole, with nothing concealed. Damage
+    /// decoded through ([`damaged`](Self::damaged)) does not count.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.concealed.is_empty()
+    }
+}
+
+/// What a lenient decode found: the lists behind [`LenientImage`].
+#[derive(Default)]
+struct Report {
+    concealed: Vec<String>,
+    damaged: Vec<String>,
+}
+
 fn image_error<T>(m: impl Into<String>) -> Result<T> {
     Err(Error::Image(m.into()))
 }
@@ -383,6 +419,48 @@ impl Document {
         resources: Option<&Dictionary>,
         options: &ImageOptions,
     ) -> Result<Image> {
+        self.decode_image_inner(stream, resources, options, None)
+    }
+
+    /// Decode an image, concealing damage instead of failing, and say what
+    /// was concealed.
+    ///
+    /// Where the strict [`decode_image_with`](Self::decode_image_with)
+    /// fails on damaged image data, this decodes what is there and lists the
+    /// rest in [`LenientImage::concealed`]:
+    /// - encoded data that ends early or turns to garbage part-way
+    ///   (a truncated Flate layer, for one);
+    /// - JPEG data cut short or damaged, filled or decoded out of step by
+    ///   `rusty_jpeg`;
+    /// - damaged or cut-off CCITT fax rows, repaired by `rusty_tiff` under the
+    ///   filter's `EndOfLine` / `EndOfBlock` / `DamagedRowsBeforeError` rules;
+    /// - JPEG 2000 tiles, tile-parts, packets or code-blocks that are missing
+    ///   or unreadable, decoded around by `rusty_jpx`;
+    /// - samples short of the image's size, filled with zero.
+    ///
+    /// An image the strict decode accepts comes back identical, with nothing
+    /// concealed. Damage that leaves nothing to show (no header, the wrong
+    /// size, an unsupported format) is still an error.
+    pub fn decode_image_lenient(
+        &self,
+        stream: &Stream,
+        resources: Option<&Dictionary>,
+        options: &ImageOptions,
+    ) -> Result<LenientImage> {
+        let mut report = Report::default();
+        let image = self.decode_image_inner(stream, resources, options, Some(&mut report))?;
+        Ok(LenientImage { image, concealed: report.concealed, damaged: report.damaged })
+    }
+
+    /// The decode behind both entry points. `conceal` is `None` for the
+    /// strict decode; with a report, damage is concealed and recorded in it.
+    fn decode_image_inner(
+        &self,
+        stream: &Stream,
+        resources: Option<&Dictionary>,
+        options: &ImageOptions,
+        mut conceal: Option<&mut Report>,
+    ) -> Result<Image> {
         let dict = &stream.dict;
         let width = dimension(self, dict, b"Width", b"W")?;
         let height = dimension(self, dict, b"Height", b"H")?;
@@ -416,15 +494,22 @@ impl Document {
                 return image_error("image codec is not the last filter");
             };
             if !partial.complete {
-                return image_error("encoded image data is damaged");
+                match conceal.as_deref_mut() {
+                    Some(r) => r.concealed.push("the filters before the image codec stopped early: the codec gets the data decoded up to that point".into()),
+                    None => return image_error("encoded image data is damaged"),
+                }
             }
             let geometry = Geometry { width, height, pixels };
             match filters::canonical_name(codec) {
-                b"DCTDecode" => self.decode_dct(&partial.data, parms.as_deref(), declared_space, geometry)?,
-                b"JPXDecode" => self.decode_jpx(&partial.data, dict, declared_space, geometry)?,
+                b"DCTDecode" => {
+                    self.decode_dct(&partial.data, parms.as_deref(), declared_space, geometry, conceal.as_deref_mut())?
+                }
+                b"JPXDecode" => {
+                    self.decode_jpx(&partial.data, dict, declared_space, geometry, conceal.as_deref_mut())?
+                }
                 bilevel => {
                     let packed = if bilevel == b"CCITTFaxDecode" {
-                        decode_ccitt(&partial.data, parms.as_deref(), geometry)?
+                        decode_ccitt(&partial.data, parms.as_deref(), geometry, conceal.as_deref_mut())?
                     } else {
                         self.decode_jbig2(&partial.data, parms.as_deref(), geometry)?
                     };
@@ -458,7 +543,11 @@ impl Document {
                 .ok_or_else(|| Error::Image("image size overflows".into()))?;
             let partial = self.decode_partial(stream, Cap::clip(expected))?;
             if partial.data.len() < expected && !options.pad_short_data {
-                return image_error(format!("{} bytes of samples, {expected} needed", partial.data.len()));
+                let message = format!("{} bytes of samples, {expected} needed", partial.data.len());
+                match conceal.as_deref_mut() {
+                    Some(r) => r.concealed.push(format!("{message}: the rest are zero")),
+                    None => return image_error(message),
+                }
             }
             let samples = if bits == 8 {
                 // 8-bit rows are already one byte per sample with no row
@@ -478,7 +567,13 @@ impl Document {
             .checked_mul(components)
             .ok_or_else(|| Error::Image("image size overflows".into()))?;
         if samples.len() < wanted && !options.pad_short_data {
-            return image_error(format!("{} samples decoded, {wanted} needed", samples.len()));
+            let message = format!("{} samples decoded, {wanted} needed", samples.len());
+            match conceal {
+                // The raw path already recorded its shortfall above.
+                Some(_) if !has_codec => {}
+                Some(r) => r.concealed.push(format!("{message}: the rest are zero")),
+                None => return image_error(message),
+            }
         }
         samples.resize(wanted, 0);
         if !matches!(space, ColorSpace::Indexed { .. }) {
@@ -494,10 +589,19 @@ impl Document {
         parms: Option<&Dictionary>,
         declared: Option<ColorSpace>,
         g: Geometry,
+        mut conceal: Option<&mut Report>,
     ) -> Result<Decoded> {
+        use rusty_jpeg::decode::WarningClass;
         use rusty_jpeg::{ColorTransform, Decoder, PixelFormat};
         let fail = |e: &dyn std::fmt::Display| Error::Image(format!("JPEG: {e}"));
         let mut decoder = Decoder::new(data);
+        // rusty_jpeg recovers damaged data and classes each repair. Its own
+        // strict mode refuses every repair, a missing end marker or stray
+        // padding bytes included, which would refuse images whose every pixel
+        // decoded. So it always recovers here, and the class decides:
+        // `Concealed` (pixels are a stand-in) is refused by the strict decode
+        // and listed by the lenient one; `Damaged` (decoded through bad data)
+        // is accepted and listed as damage; `Harmless` is neither.
         decoder.set_max_decoding_buffer_size(g.pixels.saturating_mul(8).saturating_add(1 << 16));
         decoder.read_info().map_err(|e| fail(&e))?;
         let header = decoder.frame_header().ok_or_else(|| Error::Image("JPEG has no frame".into()))?;
@@ -514,6 +618,17 @@ impl Document {
             _ => {}
         }
         let mut pixels = decoder.decode().map_err(|e| fail(&e))?;
+        for w in decoder.warnings() {
+            match (w.class(), conceal.as_deref_mut()) {
+                (WarningClass::Harmless, _) => {}
+                (WarningClass::Damaged, Some(r)) => r.damaged.push(jpeg_concealment(w)),
+                (WarningClass::Damaged, None) => {}
+                (_, Some(r)) => r.concealed.push(jpeg_concealment(w)),
+                // `Concealed`, or a class added later: some pixels are not
+                // from the data.
+                (_, None) => return image_error(format!("damaged image data ({})", jpeg_concealment(w))),
+            }
+        }
         let info = decoder.info().ok_or_else(|| Error::Image("JPEG pixel format is not supported".into()))?;
         let space = match info.pixel_format {
             PixelFormat::L8 => ColorSpace::Gray,
@@ -549,16 +664,22 @@ impl Document {
         dict: &Dictionary,
         declared: Option<ColorSpace>,
         g: Geometry,
+        conceal: Option<&mut Report>,
     ) -> Result<Decoded> {
         let fail = |e: &dyn std::fmt::Display| Error::Image(format!("JPEG 2000: {e}"));
         // A palette inside the JPEG 2000 data is expanded, unless the PDF
         // declares an /Indexed space: then the samples are indexes into the
         // PDF's own palette, which takes precedence (ISO 32000-1, 7.4.9).
         let indexed = matches!(declared, Some(ColorSpace::Indexed { .. }));
-        let mut options = rusty_jpx::DecodeOptions::new().with_apply_palette(!indexed);
+        let mut options = rusty_jpx::DecodeOptions::new()
+            .with_apply_palette(!indexed)
+            .with_allow_truncated(conceal.is_some());
         // Up to four colour channels and one of opacity.
         options.limits.max_samples = (g.pixels as u64).saturating_mul(5);
         let image = rusty_jpx::decode_jpx_with(data, &options).map_err(|e| fail(&e))?;
+        if let Some(r) = conceal {
+            r.concealed.extend(image.concealed.iter().map(jpx_concealment));
+        }
         if (image.width as usize, image.height as usize) != (g.width, g.height) {
             return image_error("JPEG 2000 dimensions disagree with /Width and /Height");
         }
@@ -636,18 +757,74 @@ impl Document {
     }
 
     #[cfg(not(feature = "dct"))]
-    fn decode_dct(&self, _: &[u8], _: Option<&Dictionary>, _: Option<ColorSpace>, _: Geometry) -> Result<Decoded> {
+    fn decode_dct(
+        &self,
+        _: &[u8],
+        _: Option<&Dictionary>,
+        _: Option<ColorSpace>,
+        _: Geometry,
+        _: Option<&mut Report>,
+    ) -> Result<Decoded> {
         Err(Error::UnsupportedFilter("DCTDecode (the `dct` feature is off)".into()))
     }
 
     #[cfg(not(feature = "jpx"))]
-    fn decode_jpx(&self, _: &[u8], _: &Dictionary, _: Option<ColorSpace>, _: Geometry) -> Result<Decoded> {
+    fn decode_jpx(
+        &self,
+        _: &[u8],
+        _: &Dictionary,
+        _: Option<ColorSpace>,
+        _: Geometry,
+        _: Option<&mut Report>,
+    ) -> Result<Decoded> {
         Err(Error::UnsupportedFilter("JPXDecode (the `jpx` feature is off)".into()))
     }
 
     #[cfg(not(feature = "jbig2"))]
     fn decode_jbig2(&self, _: &[u8], _: Option<&Dictionary>, _: Geometry) -> Result<Vec<u8>> {
         Err(Error::UnsupportedFilter("JBIG2Decode (the `jbig2` feature is off)".into()))
+    }
+}
+
+/// One line for a repair `rusty_jpeg` reported while recovering.
+#[cfg(feature = "dct")]
+fn jpeg_concealment(w: &rusty_jpeg::decode::Warning) -> String {
+    use rusty_jpeg::decode::Warning as W;
+    let what = match w {
+        W::Truncated => "the data ends before the end-of-image marker: what was not reached is grey",
+        W::SegmentEndedEarly => "a scan segment ran out of data: the rest of it is grey (or earlier scans' values)",
+        W::BadHuffmanCode => "a bad Huffman code: decoding continued out of step until the next restart marker",
+        W::RestartMarkerMismatch => "a restart marker was out of sequence: decoding resynchronised",
+        W::ExtraneousBytes => "stray bytes between segments were skipped",
+        W::MissingScan => "a component has no scan data: its plane is mid-grey",
+        W::BadArithmeticCode => "a bad arithmetic code: the rest of that segment is not decoded",
+        W::InvalidScanParameters => "a sequential scan had invalid SOS parameters: decoded as if they were valid",
+        W::UnknownMarker => "an unknown marker segment (most likely a damaged byte) was skipped",
+        W::InvalidCoefficient => "the coded data holds values no valid stream can: decoded as read",
+        W::DefaultHuffmanTable => "a Huffman table was missing: the standard Annex K table stands in",
+        W::MissingEoi => "only the end-of-image marker is missing: every pixel decoded",
+        // `Warning` is non-exhaustive: a new kind is still reported.
+        other => return format!("JPEG damage repaired ({other:?})"),
+    };
+    format!("JPEG: {what}")
+}
+
+/// One line for a concealment `rusty_jpx` reported.
+#[cfg(feature = "jpx")]
+fn jpx_concealment(c: &rusty_jpx::Concealment) -> String {
+    use rusty_jpx::ConcealmentKind as K;
+    let what = match c.kind {
+        K::TileMissing => "has no data: it is the DC level (mid-grey)".to_string(),
+        K::TilePartSkipped(why) => format!("lost a tile-part ({why}): it was skipped"),
+        K::PacketsMissing(why) => format!("stops early ({why}): the missing coding passes are zero"),
+        K::CodeBlocksCut => "has code-blocks cut short: decoded as far as they go".to_string(),
+        K::TileUnreadable(why) => format!("is unreadable ({why}): it is the DC level (mid-grey)"),
+        // `ConcealmentKind` is non-exhaustive: a new kind is still reported.
+        other => format!("was concealed ({other:?})"),
+    };
+    match c.tile {
+        Some(t) => format!("JPEG 2000 tile {t} {what}"),
+        None => format!("JPEG 2000 data {what}"),
     }
 }
 
@@ -670,10 +847,15 @@ fn jpx_sample(v: i32, bits: u8, signed: bool, scale: bool) -> u8 {
 /// Colour space, samples, alpha.
 type Decoded = (ColorSpace, Vec<u8>, Option<Vec<u8>>);
 
+/// What an image codec's output must match. Read only by the codecs, so a
+/// build with every codec feature off never reads it.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(any(feature = "dct", feature = "jpx", feature = "jbig2", feature = "ccitt")), allow(dead_code))]
 struct Geometry {
     width: usize,
     height: usize,
+    /// Read by the JPEG and JPEG 2000 decoders only.
+    #[cfg_attr(not(any(feature = "dct", feature = "jpx")), allow(dead_code))]
     pixels: usize,
 }
 
@@ -684,9 +866,12 @@ const MAX_CCITT_COLUMNS: usize = 100_000;
 
 /// CCITT fax data to packed 1-bit rows of `width` pixels, as the filter
 /// outputs them (0 is black unless `/BlackIs1`).
+///
+/// With a report (the lenient decode), damaged data is decoded as libtiff
+/// decodes it and each stand-in row is recorded; without one it is an error.
 #[cfg(feature = "ccitt")]
-fn decode_ccitt(data: &[u8], parms: Option<&Dictionary>, g: Geometry) -> Result<Vec<u8>> {
-    use rusty_tiff::ccitt::{self, Coding, Options};
+fn decode_ccitt(data: &[u8], parms: Option<&Dictionary>, g: Geometry, conceal: Option<&mut Report>) -> Result<Vec<u8>> {
+    use rusty_tiff::ccitt::{self, Coding, FilterOptions, Options, Recovery, WarningKind};
     let int = |key: &[u8]| parms.and_then(|p| p.get_i64(key));
     let flag = |key: &[u8]| parms.and_then(|p| p.get_bool(key)).unwrap_or(false);
     let k = int(b"K").unwrap_or(0);
@@ -710,7 +895,44 @@ fn decode_ccitt(data: &[u8], parms: Option<&Dictionary>, g: Geometry) -> Result<
     options.encoded_byte_align = flag(b"EncodedByteAlign");
     options.black_is_1 = flag(b"BlackIs1");
     options.max_output_bytes = stride.saturating_mul(g.height).saturating_add(stride);
-    let rows = ccitt::decode(data, &options).map_err(|e| Error::Image(format!("CCITT: {e}")))?;
+    let fail = |e: ccitt::CcittError| Error::Image(format!("CCITT: {e}"));
+    let rows = match conceal {
+        None => ccitt::decode(data, &options).map_err(fail)?,
+        Some(report) => {
+            // The PDF filter's own rules (`EndOfLine`, `EndOfBlock`,
+            // `DamagedRowsBeforeError`), not `decode_with`'s TIFF ones: those
+            // re-decode an intact `/EndOfBlock false` stream as libtiff would
+            // and report every row damaged.
+            let mut filter = FilterOptions::new(options.clone())
+                .with_end_of_line(flag(b"EndOfLine"))
+                .with_end_of_block(parms.and_then(|p| p.get_bool(b"EndOfBlock")).unwrap_or(true))
+                .with_damaged_rows_before_error(
+                    int(b"DamagedRowsBeforeError").and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+                )
+                .with_recovery(Recovery::Lenient);
+            if let Ok(k) = u32::try_from(k) {
+                filter.options.k = k;
+            }
+            let decoding = ccitt::decode_filter(data, &filter).map_err(fail)?;
+            for w in &decoding.warnings {
+                let line = match w.kind {
+                    // Every row decoded; only the EOL framing was missing.
+                    WarningKind::MissingEndOfLine => continue,
+                    WarningKind::Truncated => {
+                        format!("CCITT fax data stops in row {} ({}): the rest is white", w.row, w.message)
+                    }
+                    WarningKind::ConcealedRow => format!(
+                        "CCITT fax row {} is damaged ({}): repaired, and 2-D rows after it up to the next 1-D row may be wrong",
+                        w.row, w.message
+                    ),
+                    // `WarningKind` is non-exhaustive: a new kind is still reported.
+                    _ => format!("CCITT fax row {}: {}", w.row, w.message),
+                };
+                report.concealed.push(line);
+            }
+            decoding.data
+        }
+    };
     let out_stride = g.width.div_ceil(8);
     if stride == out_stride {
         return Ok(rows);
@@ -727,7 +949,7 @@ fn decode_ccitt(data: &[u8], parms: Option<&Dictionary>, g: Geometry) -> Result<
 }
 
 #[cfg(not(feature = "ccitt"))]
-fn decode_ccitt(_: &[u8], _: Option<&Dictionary>, _: Geometry) -> Result<Vec<u8>> {
+fn decode_ccitt(_: &[u8], _: Option<&Dictionary>, _: Geometry, _: Option<&mut Report>) -> Result<Vec<u8>> {
     let _ = MAX_CCITT_COLUMNS;
     Err(Error::UnsupportedFilter("CCITTFaxDecode (the `ccitt` feature is off)".into()))
 }

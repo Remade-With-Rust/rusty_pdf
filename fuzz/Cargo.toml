@@ -15,6 +15,11 @@ rusty_pdf_core = { path = "../crates/rusty_pdf_core" }
 # the main workspace must not inherit.
 [workspace]
 
+# Fuzz what ships: the same inflate as the main workspace.
+[patch.crates-io]
+zlib-rs = { git = "https://github.com/Remade-With-Rust/rusty_zlib", tag = "v0.1.4" }
+rusty_zlib = { git = "https://github.com/Remade-With-Rust/rusty_zlib", tag = "v0.1.4" }
+
 [[bin]]
 name = "parse_document"
 path = "fuzz_targets/parse_document.rs"

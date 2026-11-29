@@ -40,3 +40,6 @@ yanked = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# The house zlib, patched in for zlib-rs (root Cargo.toml `[patch.crates-io]`),
+# pinned to a release tag.
+allow-git = ["https://github.com/Remade-With-Rust/rusty_zlib"]

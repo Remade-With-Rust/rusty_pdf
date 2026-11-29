@@ -255,6 +255,9 @@ fn mutated_files_never_panic() {
                 for (_, o) in x.iter() {
                     if let Ok(rusty_pdf_core::Object::Stream(s)) = doc.resolve(o) {
                         let _ = doc.decode_image(s, &ImageOptions::default());
+                        // The lenient decode hands damaged data further into
+                        // the codecs: it must stay as bounded as the strict one.
+                        let _ = doc.decode_image_lenient(s, None, &ImageOptions::default());
                     }
                 }
             }

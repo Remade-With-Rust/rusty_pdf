@@ -9,9 +9,15 @@ decodes all stream filters including the four image codecs; and offers pages, co
 layer, image decoding, editing, and incremental and full saves. On the pinned pdf.js corpus it
 opens 986 of 989 files with no panics and no timeouts (README has the table).
 
-`rusty_pdf_core` 0.2.0 is on crates.io and the repository is public. 0.2.0 is the
-performance release (see the crate's CHANGELOG): SIMD inflate actually reachable, half the
-allocations, and instruction counts down 22-82% per workload, output byte-identical. The
+`rusty_pdf_core` 0.2.1 is on crates.io and the repository is public.
+- 0.2.0 was the performance release (see the crate's CHANGELOG): SIMD inflate actually
+  reachable, half the allocations, and instruction counts down 22-82% per workload, output
+  byte-identical.
+- 0.2.1 is the house-codec round:
+  - rusty_zlib called directly, with no flate2;
+  - rusty_jpeg 0.5.2 bit-exact, rusty_jpx 0.1.2 and rusty_tiff 0.1.13;
+  - `decode_image_lenient` for damaged images;
+  - a strict JPEG decode that refuses filled-in pixels. The
 measurement tools it was done with are `bench/` (oracle, allocation census, timed and
 callgrind workloads), `scripts/abba.ps1` and `scripts/ir.sh`. FFAI's trial port of
 `ffai-media/src/pdf.rs` passed its 12 tests; its diff of composited pages over the corpus found
@@ -94,7 +100,7 @@ Dependency direction, strictly downward:
         \     /  \
          font     \
             \      \
-             rusty_pdf_core ── flate2(zlib-rs), RustCrypto, rusty_jpeg / jpx / jbig2 / tiff
+             rusty_pdf_core ── rusty_zlib, RustCrypto, rusty_jpeg / jpx / jbig2 / tiff
 ```
 
 `rusty_pdf_core` never depends on a renderer, a font parser or a rasteriser. A consumer that
@@ -106,7 +112,7 @@ Every crate is `#![forbid(unsafe_code)]`. Versions are written by `cargo add`, n
 
 | Need | Crate | Why this one |
 |---|---|---|
-| Flate | `flate2`, `zlib-rs` backend, default features off | pure Rust; the same backend `rusty_png` and `rusty_tiff` ship |
+| Flate | `rusty_zlib` (the house zlib-rs fork), called directly through its safe `Inflate::decompress_vec` / `Deflate::compress_vec`; no flate2 | Pure Rust, and every consumer gets it with nothing to configure. Switched 2026-11-28 (0.1.3): corpus byte-identical, error text included, and the encoder byte-identical to flate2's `ZlibEncoder` default (parity test). Flate takes 11.2% fewer instructions and runs ~2% faster than zlib-rs. The workspace also patches `zlib-rs` (and `rusty_zlib`, to keep one copy) to the same tag, so other flate2 users in the graph (rusty_tiff's Deflate, lopdf in the oracle) run the same inflate |
 | LZW, ASCII85, ASCIIHex, RunLength, PNG and TIFF predictors | written here | each is under 150 lines and needs our output cap built in |
 | DCTDecode | `rusty_jpeg` | house |
 | JPXDecode | `rusty_jpx` (`decode_jpx`, `alpha()` is the SMaskInData mask) | house |
@@ -406,7 +412,7 @@ session. It does not block 2.1 to 2.7.
 | 3.1 Serialiser | typed object and content-stream writers on the core's object model, the same code path `save` uses. Deterministic output: same input, same bytes |
 | 3.2 Document, page, surface | the API in section 4 |
 | 3.3 Fonts | TrueType and CFF subsetting, variable-font instancing, CID-keyed Type 0 with Identity-H, `ToUnicode` and ActualText from the glyphs' text ranges, widths, Type 3 for colour glyphs (COLR, bitmap, SVG through `rusty_svgtree`) |
-| 3.4 Images | decoded planes (RGB, grey, CMYK, DeviceN, separate alpha) to Flate with a predictor; JPEG pass-through with its ICC profile, CMYK JPEG with inverted `/Decode`; PNG, GIF and WebP decoded by the house crates; soft masks; ICC profiles |
+| 3.4 Images | decoded planes (RGB, grey, CMYK, DeviceN, separate alpha) to Flate with a predictor; JPEG pass-through with its ICC profile, CMYK JPEG with inverted `/Decode`; PNG, GIF and WebP decoded by the house crates; soft masks; ICC profiles. **Any JPEG Freehold can decode is accepted** (Freehold ask, 2026-11-28): Huffman baseline, extended and progressive (SOF0/1/2) pass through as DCTDecode; everything DCTDecode does not promise readers (arithmetic-coded SOF9–11, lossless SOF3, hierarchical) is decoded by `rusty_jpeg` and embedded as Flate, lossless, with a re-encode to baseline JPEG as an opt-in. The frame type is read from the marker, never from the file name. Freehold Design re-encodes these itself until this lands |
 | 3.5 Paint | linear and radial gradients as shadings, mesh gradients, tiling patterns, masks (alpha and luminosity, backdrop, transfer function), opacity, blend modes, isolated and knockout groups, CMYK blending groups |
 | 3.6 Print | Separation and DeviceN colours, overprint, output intent, `Trapped`, trim, bleed and art boxes |
 | 3.7 Navigation | link annotations, destinations, outlines, page labels, embedded files, optional content groups |
@@ -414,9 +420,31 @@ session. It does not block 2.1 to 2.7.
 | 3.9 Tagged PDF | structure tree (`Hn`, `P`, `Div`, `BlockQuote`, `Figure` with alternate text), marked content, artifacts, parent tree, role map, language |
 | 3.10 Conformance | validators that refuse to finish a document that breaks the standard and say which rule. First the levels in use: PDF/A-2b, PDF/X-4, PDF/X-3, PDF/X-1a. Then PDF/A-3b and PDF/UA-1 |
 | 3.11 Page import | placing a page of an existing PDF into a new one as a form XObject, vectors intact (`draw_pdf_page`, what `hayro-write` does today). Built on the phase 1 reader |
-| 3.12 SVG | `draw_svg`, through `rusty_svgtree` (one call site today, through `krilla-svg`) |
+| 3.12 SVG | `draw_svg`, drawing a `rusty_svgtree` tree into a page or form XObject as vectors: replaces `krilla-svg`, so resvg and usvg leave Freehold entirely (Tim's direction, 2026-11-28). Interface: see "The SVG seam" below the table |
 | 3.13 Simple text | `draw_text` from a string, for Deck. Needs a shaper inside the writer: decision D6 |
 | 3.14 Encryption | AES-256 on write. Decision D4 covers the legacy ciphers |
+
+**The SVG seam (step 3.12).** Agreed with the rusty_svgtree owners (remade-ffmpeg-rs-c6) on
+2026-11-28. The writer depends on rusty_svgtree behind an `svg` feature, with
+`default-features = false`, and rusty_svgtree never learns about PDF. The writer walks the
+resolved, usvg-shaped tree read-only:
+
+  - groups map to transparency groups (`should_isolate`), soft masks (`Mask`) and clips;
+  - `Path::data().segments()` gives the path data;
+  - gradients become shadings, with `base().transform()` as the `/Matrix`; reflect and repeat spread are emulated with stitching functions;
+  - patterns become tiling patterns, with `transform()` and `rect()` as the `/Matrix` and `/BBox`;
+  - images arrive as encoded bytes. JPEG passes through as DCTDecode. The house crates decode PNG, GIF and WebP with straight alpha. A nested `ImageKind::Svg` is drawn recursively;
+  - text arrives as `Text::glyph_runs()` from their PR (a). Glyph transforms become text matrices, and cluster ranges feed ToUnicode and ActualText. Fonts come from `FontProvider::font_data`, subset once per document. `Text::flattened()` is the fallback;
+  - a group with filters is rasterised with `rusty_svgtree::render_node` and placed as an image.
+
+  Everything arrives already in user space: no units fields, and images sit at 0,0 at their intrinsic size. Settled in their PR (a), remade_ffmpeg_rs #256. It ships in rusty_svgtree 0.3.0 together with PRs (b) (image loader, nested SVG) and (c) (font callbacks): release-plz bumps the minor version for any new feature on a 0.x crate.
+  - Dependency: `rusty_svgtree = { version = "0.3.0", default-features = false, features = ["text"] }`. That gives `glyph_runs`, `FontProvider::font_data`, `FontData` and `Tree::fonts`, and `render_node` needs no feature. There is no fontdb and no system font scan: the caller's own provider goes in `Options::fonts`.
+  - (b) adds an `image_loader` field, so a struct-literal `Options` needs `..Default::default()`.
+  - A crate published on crates.io cannot depend on git, so the writer waits for the 0.3.0 release.
+  - Font de-duplication is keyed by `FontId`. Within one provider, an id names one face for that provider's lifetime, and it compares equal across every tree parsed with the same provider, nested SVGs included. The bundled `Fonts` caches the bytes per id.
+  - Variable fonts: each `GlyphRun` carries the `variations` shaping used, plus `optical_size`. `opsz` is set to the optical size only when the font has that axis and the run's variations don't already set it.
+  - Clip paths can contain text: clip with `Text::flattened()`. Clip content can hold groups with their own transform and clip, so recurse. Each clip child `Path` carries its clip rule in `fill().rule()` and is skipped when `is_visible()` is false. Glyph outlines are always nonzero.
+  - Decoded image pixels from `Image::decode` stay premultiplied. The writer decodes PNG, GIF and WebP itself, from the encoded bytes.
 
 **Gate.**
 - veraPDF accepts a PDF/A-2b and a PDF/A-3b export, and passes the UA-1 profile on a tagged
@@ -484,7 +512,7 @@ allows.
 | Gate | How this repository meets it |
 |---|---|
 | G1 our name | section 2: no crate named `rusty_pdf`; `repository` points at the org |
-| G2 no C | pure Rust graph; `flate2` on `zlib-rs`; oracles and external checkers are not dependencies of any published crate |
+| G2 no C | pure Rust graph; Flate on `rusty_zlib` directly; oracles and external checkers are not dependencies of any published crate |
 | G3 targets | host and `wasm32-unknown-unknown` for core, font, render and write |
 | G4 allocator | only `rusty_pdf_cli`, benches and examples |
 | G6 supply chain | `deputy gate .`, `cargo deny check` |

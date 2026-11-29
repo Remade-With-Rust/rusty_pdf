@@ -12,7 +12,7 @@
 
 use crate::error::{Error, Result};
 use crate::object::Dictionary;
-use flate2::{Decompress, FlushDecompress, Status};
+use rusty_zlib::{Deflate, DeflateFlush, Inflate, InflateFlush, Status};
 
 /// What a decoder produced: the bytes, and whether the input was whole.
 pub(crate) type Decoded = (Vec<u8>, bool);
@@ -132,7 +132,8 @@ pub(crate) fn flate_decode(data: &[u8], cap: Cap) -> Result<Decoded> {
         && (u16::from(data[0]) << 8 | u16::from(data[1])) % 31 == 0
         && data[1] & 0x20 == 0;
     let body = if zlib_header { &data[2..] } else { data };
-    let mut inflater = Decompress::new(false);
+    // Raw deflate with a 32 KiB window, as flate2's `Decompress::new(false)`.
+    let mut inflater = Inflate::new(false, 15);
     // Size the output from the input instead of doubling from nothing: a
     // clipped decode knows exactly what it needs (an image's samples), but
     // never more than deflate's ~1032:1 ceiling can produce from this input,
@@ -161,7 +162,7 @@ pub(crate) fn flate_decode(data: &[u8], cap: Cap) -> Result<Decoded> {
         // `total_in` cannot exceed `body.len()`, which is a `usize`.
         let consumed = usize::try_from(inflater.total_in()).unwrap_or(usize::MAX).min(body.len());
         let before = (inflater.total_in(), out.len());
-        match inflater.decompress_vec(&body[consumed..], &mut out, FlushDecompress::None) {
+        match inflater.decompress_vec(&body[consumed..], &mut out, InflateFlush::NoFlush) {
             Ok(Status::StreamEnd) => {
                 if out.len() > max {
                     return cap.exceeded(out);
@@ -174,7 +175,20 @@ pub(crate) fn flate_decode(data: &[u8], cap: Cap) -> Result<Decoded> {
                     return incomplete("FlateDecode", out, "data ends before the stream does");
                 }
             }
-            Err(e) => return incomplete("FlateDecode", out, e.to_string()),
+            Err(e) => {
+                // zlib's own message ("invalid block type", ...), worded as
+                // flate2 worded it, so error text did not change with the
+                // switch to rusty_zlib.
+                let detail = match e {
+                    rusty_zlib::InflateError::NeedDict { .. } => Some("requires a dictionary"),
+                    _ => inflater.error_message(),
+                };
+                let message = match detail {
+                    Some(d) => format!("deflate decompression error: {d}"),
+                    None => String::from("deflate decompression error"),
+                };
+                return incomplete("FlateDecode", out, message);
+            }
         }
     }
 }
@@ -192,13 +206,35 @@ fn incomplete(filter: &str, out: Vec<u8>, message: impl Into<String>) -> Result<
 /// Compress `plain` as a zlib stream.
 #[must_use]
 pub fn flate_encode(plain: &[u8]) -> Vec<u8> {
-    use std::io::Write;
-    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    match enc.write_all(plain).and_then(|()| enc.finish()) {
-        Ok(v) => v,
-        // Writing to a `Vec` does not fail. If it ever did, stored blocks are
-        // still a valid zlib stream of the same data.
-        Err(_) => flate_stored(plain),
+    // Level 6 with a zlib header and a 32 KiB window: flate2's
+    // `ZlibEncoder` at `Compression::default()`, byte for byte (the parity
+    // suite's `flate_encode` test holds that).
+    let mut enc = Deflate::new(6, true, 15);
+    // And the same calls as flate2's writer: all remaining input under
+    // `NoFlush`, then `Finish` with none, each into a 32 KiB buffer emptied
+    // between calls. The encoder's block boundaries depend on both the flush
+    // sequence and the output space per call: a single `Finish` into one big
+    // buffer gave different bytes for a 2 MB stream.
+    const STEP: usize = 32 * 1024;
+    let mut out = Vec::with_capacity(plain.len() / 2 + 64);
+    let mut step: Vec<u8> = Vec::with_capacity(STEP);
+    loop {
+        step.clear();
+        let consumed = usize::try_from(enc.total_in()).unwrap_or(usize::MAX).min(plain.len());
+        let (input, flush) = if consumed < plain.len() {
+            (&plain[consumed..], DeflateFlush::NoFlush)
+        } else {
+            (&plain[..0], DeflateFlush::Finish)
+        };
+        let result = enc.compress_vec(input, &mut step, flush);
+        out.extend_from_slice(&step);
+        match result {
+            Ok(Status::StreamEnd) => return out,
+            Ok(Status::Ok | Status::BufError) => {}
+            // Compressing into a `Vec` does not fail. If it ever did, stored
+            // blocks are still a valid zlib stream of the same data.
+            Err(_) => return flate_stored(plain),
+        }
     }
 }
 

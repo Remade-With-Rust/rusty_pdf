@@ -62,7 +62,7 @@ pub use content::{Content, Operation, Operator};
 pub use document::{Document, LoadOptions};
 pub use error::{Error, Result};
 pub use filters::flate_encode;
-pub use image::{ColorSpace, Image, ImageOptions};
+pub use image::{ColorSpace, Image, ImageOptions, LenientImage};
 pub use object::{Dictionary, Object, ObjectId, Stream, StringFormat};
 pub use page::{Page, Rect};
 pub use writer::SaveMode;
