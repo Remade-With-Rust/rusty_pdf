@@ -660,6 +660,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty_zlib"
+version = "0.1.4"
+source = "git+https://github.com/Remade-With-Rust/rusty_zlib?tag=v0.1.4#f79c32d23aac0f507120259c323c537ca1d89af5"
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -904,5 +909,7 @@ dependencies = [
 [[package]]
 name = "zlib-rs"
 version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+source = "git+https://github.com/Remade-With-Rust/rusty_zlib?tag=v0.1.4#f79c32d23aac0f507120259c323c537ca1d89af5"
+dependencies = [
+ "rusty_zlib",
+]
