@@ -603,9 +603,9 @@ checksum = "4ae8c93186b4d6dfe523304a29fb336e33bc6e96d25bdc0a2dde7ddd97214af5"
 
 [[package]]
 name = "rusty_jpeg"
-version = "0.4.15"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e14595f8d6be7c650e6ccc5aa73f8ecd42368e975516c1f46e11ccde91675972"
+checksum = "e892a21baa9df0b933988425a2dab75824ae9add63906fca2eb739318956e3f5"
 
 [[package]]
 name = "rusty_jpx"
