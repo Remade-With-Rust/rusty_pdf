@@ -20,7 +20,7 @@ jpeg-scalar = ["dep:rusty_jpeg", "rusty_jpeg/platform_independent"]
 
 [dependencies]
 rusty_pdf_core = { path = "../crates/rusty_pdf_core", default-features = false, features = ["dct", "jpx", "jbig2", "ccitt"] }
-rusty_jpeg = { version = "0.4.15", optional = true }
+rusty_jpeg = { version = "0.5.2", optional = true }
 
 # Not the workspace lints: those forbid `unsafe`, and the counting allocator
 # (a `GlobalAlloc`, which only a deliverable may install) needs one allowed impl.
